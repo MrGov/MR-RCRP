@@ -143,21 +143,82 @@ class Study:
 
     def run_one(self,e,seed,pairs,*,reference_executor=False):
         start=perf_counter()
-        allowance=self.cfg['seconds_by_tasks'][str(e['n_tasks'])]
-        # Loading, cost matrix and constructor are inside the allowance.
-        cls=ALNSSolver if pairs is None else PairPortfolioSolver
-        s=cls(instance(e),constructor=self.cfg['constructor'],config=self.config(seed,seconds=allowance))
-        error=None; result=None; kernels={}; executors={}
+        seconds_per_task = float(
+        self.cfg.get("seconds_per_task", 1.0) )
+        if seconds_per_task <= 0:
+            raise ValueError("seconds_per_task must be positive")
+        n_tasks = int(e["n_tasks"])
+        allowance = n_tasks * seconds_per_task
+        # 根据是否使用配对算子池选择求解器
+        cls = ALNSSolver if pairs is None else PairPortfolioSolver
+        s = cls(instance(e),constructor=self.cfg["constructor"],config=self.config(seed, seconds=allowance) )
+
+        error = None
+        result = None
+        kernels = {}
+        executors = {}
         try:
             with ExitStack() as stack:
                 if pairs is not None: kernels,executors=self.attach(s,pairs,stack,
                     reference_executor=reference_executor)
-                setup=perf_counter()-start
-                s.config.max_runtime_seconds=max(.001,allowance-setup)
-                result=s.solve()
+                setup = perf_counter() - start
+                # ALNS 始终使用完整的 N × seconds_per_task 秒
+                s.config.max_runtime_seconds = allowance
+                # 不限制 ALNS 迭代次数
+                s.config.iterations = None
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"Setup exceeded time budget: "
+                        f"setup={setup:.3f}s, allowance={allowance:.3f}s"
+                    )
+                # ALNS 主循环使用剩余时间，迭代次数不设上限
+                s.config.iterations = None
+                s.config.max_runtime_seconds = remaining
+                result = s.solve()
         except Exception as exc:
             error=f'{type(exc).__name__}: {exc}'
-        elapsed=perf_counter()-start
+        # 本次实验实际总耗时，包含初始化、搜索和清理
+        elapsed = perf_counter() - start
+        # ALNS 搜索实际耗时
+        solve_seconds = (
+            result.runtime_seconds
+            if result is not None
+            else None )
+        # ANS 本身超过搜索预算的时间
+        solve_overshoot = (
+            max(0.0, solve_seconds - allowance)
+            if solve_seconds is not None
+            else 0.0
+        )
+        # 非搜索耗时，包含初始化、执行器清理等
+        non_search_seconds = (
+            max(0.0, elapsed - solve_seconds)
+            if solve_seconds is not None
+            else elapsed
+        )
+
+
+        row = {
+            "instance_id": e["instance_id"],
+            "seed": seed,
+            # 明确表示这是 ALNS 搜索预算
+            "budget_seconds": allowance,
+            "budget_scope": "solve_only",
+            # 整个实验实际耗时
+            "end_to_end_seconds": elapsed,
+            # 初始化和执行器准备
+            "setup_seconds": locals().get("setup", elapsed),
+            # ALNS 搜索超时量
+            "overshoot_seconds": solve_overshoot,
+            # 除搜索以外的总开销
+            "non_search_seconds": non_search_seconds,
+            "error": error,
+            "valid": result is not None,    
+             'pairs':pairs,'config':asdict(s.config),'executors':{n:x.samples for n,x in executors.items()},
+             'kernel_summary':{n:{'calls':len(k.records),'prices':sum(r.get('price_requests',r.get('prices',0)) for r in k.records),
+                                 'budget_completions':sum(r.get('status')=='budget_exhausted' or r.get('budget_stop',False)
+                                                          for r in k.records)} for n,k in kernels.items()} }
+
         row={'instance_id':e['instance_id'],'seed':seed,'budget_seconds':allowance,
              'end_to_end_seconds':elapsed,'overshoot_seconds':max(0,elapsed-allowance),
              'setup_seconds':locals().get('setup',elapsed),'error':error,'valid':result is not None,

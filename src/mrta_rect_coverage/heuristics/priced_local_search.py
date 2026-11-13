@@ -30,6 +30,8 @@ from ..core.incremental_route import RouteIncrementalEvaluator
 from ..core.models import MultiRobotSolution, SolutionEvaluation
 from ..core.solution_evaluator import MultiRobotSolutionEvaluator
 from .neighborhood import RelocateMove, SwapMove, TwoOptMove
+from itertools import count
+from time import perf_counter
 
 ACCEPTANCE_TOLERANCE = 1e-9
 
@@ -38,11 +40,13 @@ class _RouteCostView:
     """Holds the current routes plus their exact per-route costs."""
 
     def __init__(
-        self,
-        routes: Sequence[Sequence[int]],
-        pricer: RouteIncrementalEvaluator,
-        costs: Optional[Sequence[float]] = None,
-    ):
+    self,
+    routes,
+    pricer,
+    costs=None,
+    *,
+    deadline: float | None = None,):
+        self.deadline = deadline
         self.pricer = pricer
         self.routes: List[List[int]] = [list(route) for route in routes]
         if costs is None:
@@ -82,6 +86,13 @@ class _RouteCostView:
         self._removal_cache.clear()
         self._insertion_cache.clear()
 
+    def _check_deadline(self) -> None:
+        if (
+            self.deadline is not None
+            and perf_counter() >= self.deadline
+        ):
+            raise _LocalSearchDeadlineReached()
+    
     # -- pricing -----------------------------------------------------------
     def removal(self, robot: int, index: int) -> float:
         key = (robot, index)
@@ -235,49 +246,99 @@ def run_priced_local_search(
     initial_solution: MultiRobotSolution,
     evaluator: MultiRobotSolutionEvaluator,
     pricer: RouteIncrementalEvaluator,
-    max_iterations: int = 1,
+    max_iterations: int | None = 1,
     initial_evaluation: Optional[SolutionEvaluation] = None,
+    deadline: float | None = None,
 ) -> Tuple[MultiRobotSolution, SolutionEvaluation]:
-    """Same decisions as ``run_stronger_local_search``, priced from route tables."""
+   
+
+    if max_iterations is not None and max_iterations < 1:
+        raise ValueError(
+            "max_iterations must be >= 1 or None"
+        )
+
+    if max_iterations is None and deadline is None:
+        raise ValueError(
+            "Unbounded local search requires a deadline"
+        )
 
     if initial_evaluation is None:
-        initial_evaluation = evaluator.evaluate(initial_solution)
+        initial_evaluation = evaluator.evaluate(
+            initial_solution
+        )
+
     view = _RouteCostView(
         initial_solution.routes,
         pricer,
         costs=initial_evaluation.per_robot_costs,
+        deadline=deadline,
     )
 
-    for _ in range(max_iterations):
-        improved = False
+    iterations = (
+        count()
+        if max_iterations is None
+        else range(max_iterations)
+    )
 
-        relocate = _scan_relocates(view, from_robot=view.bottleneck_robot())
-        if relocate is not None:
-            view.apply_relocate(relocate)
-            continue
+    try:
+        for _ in iterations:
+            
+            improved = False
 
-        relocate = _scan_relocates(view)
-        if relocate is not None:
-            view.apply_relocate(relocate)
-            improved = True
-        else:
-            intra_swap = _scan_intra_route_swaps(view)
-            if intra_swap is not None:
-                view.apply_swap(intra_swap)
+            # 邻域 1：瓶颈机器人任务迁移
+            relocate = _scan_relocates(
+                view,
+                from_robot=view.bottleneck_robot(),
+            )
+
+            if relocate is not None:
+                view.apply_relocate(relocate)
+                continue
+
+            # 邻域 2：一般跨机器人任务迁移
+            relocate = _scan_relocates(view)
+
+            if relocate is not None:
+                view.apply_relocate(relocate)
                 improved = True
+
             else:
-                two_opt = _scan_intra_route_two_opt(view)
-                if two_opt is not None:
-                    view.apply_two_opt(two_opt)
+                # 邻域 3：同一机器人内部任务交换
+                intra_swap = _scan_intra_route_swaps(view)
+
+                if intra_swap is not None:
+                    view.apply_swap(intra_swap)
                     improved = True
+
                 else:
-                    inter_swap = _scan_inter_route_swaps(view)
-                    if inter_swap is not None:
-                        view.apply_swap(inter_swap)
+                    # 邻域 4：同一机器人 2-opt
+                    two_opt = _scan_intra_route_two_opt(view)
+
+                    if two_opt is not None:
+                        view.apply_two_opt(two_opt)
                         improved = True
 
-        if not improved:
-            break
+                    else:
+                        # 邻域 5：跨机器人任务交换
+                        inter_swap = _scan_inter_route_swaps(
+                            view
+                        )
 
-    solution = MultiRobotSolution(routes=[list(route) for route in view.routes])
+                        if inter_swap is not None:
+                            view.apply_swap(inter_swap)
+                            improved = True
+
+            # 五类邻域均无法改善时，提前结束
+            if not improved:
+                break
+
+    except _LocalSearchDeadlineReached:
+        # 终止当前 LS，不丢弃已经完成的改善动作
+        pass
+
+    # 最终仍使用完整 Exact Route-DP 验证结果
+    solution = MultiRobotSolution(
+        routes=[list(route) for route in view.routes]
+    )
+
     return solution, evaluator.evaluate(solution)
