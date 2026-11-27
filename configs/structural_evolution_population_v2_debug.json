@@ -1,0 +1,30 @@
+{
+  "evaluation_engine": "population_v2",
+ "output_dir": "outputs/structural_population/evolution_population_v2_debug_001",
+  "development": [
+    "development/HV-GEOM/R2_T20_0"
+  ],
+  "reserved": [
+    "development/TURN-HIGH/R4_T60_1",
+    "development/SWEEP-NARROW/R8_T100_1"
+  ],
+  "reserved_history": "Batch-held from LLM evolution, not an untouched independent test set.",
+  "seeds": [23],
+  "seconds_per_task": 1.0,
+  "constructor": "spatial_sort",
+  "population_size": 10,
+  "population_acceptance": "all",
+  "diversity_weight": 0.15,
+  "quality_gap": 0.12,
+  "control_manual_pair_index": 1,
+  "rounds": 1,
+  "children_per_round": 2,
+  "max_requests": 2,
+  "max_output_tokens": 7500,
+  "population_capacity": 10,
+  "population_quality_floor": 0.05,
+  "stagnant_rounds": 2,
+  "beam_width": 3,
+  "price_cap": 80000,
+  "allow_engineering_repair": false
+}

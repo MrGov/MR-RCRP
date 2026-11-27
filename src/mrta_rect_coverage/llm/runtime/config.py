@@ -22,6 +22,7 @@ class LLMRuntimeConfig:
     timeout: int = 120
     max_retries: int = 2
     max_output_tokens: int | None = None
+    use_responses_api: bool = True
 
 
 def load_from_env() -> LLMRuntimeConfig:
@@ -45,6 +46,12 @@ def load_from_env() -> LLMRuntimeConfig:
         timeout=int(os.getenv("OPERATOR_LLM_TIMEOUT", "120")),
         max_retries=int(os.getenv("OPERATOR_LLM_MAX_RETRIES", "2")),
         max_output_tokens=_parse_optional_int(os.getenv("OPERATOR_LLM_MAX_OUTPUT_TOKENS")),
+         # 新增：从 .env 读取 API 调用模式
+        use_responses_api=(
+            os.getenv(
+                "OPERATOR_LLM_USE_RESPONSES_API", "true"
+            ).strip().lower() == "true"
+        ),
     )
 
 

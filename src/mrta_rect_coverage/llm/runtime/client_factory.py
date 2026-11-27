@@ -39,7 +39,7 @@ def build_langchain_chat_model(config: LLMRuntimeConfig) -> ChatOpenAI:
         "api_key": config.api_key,
         "max_retries": config.max_retries,
         "request_timeout": config.timeout,
-        "use_responses_api": True,
+        "use_responses_api":  config.use_responses_api,
     }
     signature = inspect.signature(_ChatOpenAI)
     if config.max_output_tokens is not None:
@@ -60,7 +60,8 @@ def build_langchain_chat_model(config: LLMRuntimeConfig) -> ChatOpenAI:
     )
     if "use_responses_api" not in signature.parameters and not accepts_kwargs:
         raise RuntimeError("installed langchain-openai does not support Responses API")
-    if "output_version" in signature.parameters or accepts_kwargs:
+    if config.use_responses_api and ("output_version" in signature.parameters or accepts_kwargs
+):
         kwargs["output_version"] = "responses/v1"
     if config.base_url:
         kwargs["base_url"] = config.base_url

@@ -36,6 +36,11 @@ from time import perf_counter
 ACCEPTANCE_TOLERANCE = 1e-9
 
 
+class _LocalSearchDeadlineReached(Exception):
+    """保留给现有局部搜索异常处理使用。"""
+    pass
+
+
 class _RouteCostView:
     """Holds the current routes plus their exact per-route costs."""
 

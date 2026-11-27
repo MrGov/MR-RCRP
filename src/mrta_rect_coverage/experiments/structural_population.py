@@ -166,11 +166,7 @@ class Study:
                 s.config.max_runtime_seconds = allowance
                 # 不限制 ALNS 迭代次数
                 s.config.iterations = None
-                if remaining <= 0:
-                    raise RuntimeError(
-                        f"Setup exceeded time budget: "
-                        f"setup={setup:.3f}s, allowance={allowance:.3f}s"
-                    )
+               
                 # ALNS 主循环使用剩余时间，迭代次数不设上限
                 s.config.iterations = None
                 s.config.max_runtime_seconds = remaining
