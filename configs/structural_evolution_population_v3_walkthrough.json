@@ -1,6 +1,6 @@
 {
   "evaluation_engine": "population_racing_v3",
-   "output_dir": "outputs/structural_population/evolution_population_v3_walkthrough_001",
+   "output_dir": "outputs/structural_population/evolution_population_v3_prompt_v2_001",
   "development": [
     "development/HV-GEOM/R2_T20_0"
   ],
@@ -22,13 +22,13 @@
   "rounds": 1,
   "children_per_round": 4,
   "max_requests": 8,
-  "max_output_tokens": 7500,
+  "max_output_tokens": 9000,
   "population_capacity": 10,
   "population_quality_floor": 0.05,
   "stagnant_rounds": 2,
   "beam_width": 3,
   "price_cap": 80000,
-  "allow_engineering_repair": false,
+  "allow_engineering_repair": true,
   "racing": {
     "enabled": true,
     "mode": "debug",
