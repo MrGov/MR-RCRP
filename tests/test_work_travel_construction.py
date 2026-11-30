@@ -61,10 +61,3 @@ def test_price_cap_discards_partial_construction():
     assert row['price_requests'] == 7
     assert solver.initial_solution.routes == old
     assert row['assigned_tasks'] < 12
-
-
-def test_route_matching_ignores_robot_permutation():
-    from mrta_rect_coverage.experiments.constructor_followup import route_match
-    result = route_match([[1, 2], [3], [4, 5]], [[5, 4], [2, 1], [3]])
-    assert result['changed_assignment_tasks'] == 0
-    assert tuple(result['right_robot_for_left']) == (1, 2, 0)

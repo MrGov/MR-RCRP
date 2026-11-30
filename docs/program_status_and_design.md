@@ -1,6 +1,6 @@
 # Program Status and Evidence Boundaries
 
-This is the current factual status page. It describes the repository at the reviewed local HEAD and available records; it is not an authorization to run providers, experiments, or locked data. Historical reports and raw outputs are preserved as recorded.
+This page preserves the factual status and evidence recorded in its dated entries; it is not an authorization to run providers, experiments, or locked data. As of 2026-11-30, the active code path is V3 LLM Evolution + Statistical Racing over Population-ALNS. The experiment findings below retain their original scope and are historical evidence, not current algorithm entry points.
 
 **Current development scope (2026-11-04):** `constructor_followup_005` completes
 one initialization change and its full regression evaluation. The frozen

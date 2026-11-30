@@ -1,9 +1,4 @@
-"""Independent single-instance runner for manual B1 ALNS and frozen r4_c2.
-
-No LLM provider/model is called.  Generated code requires explicit acknowledgement
-and the locally preserved, hash-matching run_001 archive.  Does not edit experiment
-source files, manifests, candidates, or existing outputs.
-"""
+"""Independent single-instance runner for manual ALNS and Population-ALNS pairs."""
 from __future__ import annotations
 
 import argparse
@@ -11,8 +6,6 @@ import csv
 import hashlib
 import json
 import math
-from collections import Counter
-from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,8 +18,6 @@ from mrta_rect_coverage.heuristics.alns_solver import ALNSConfig, ALNSSolver
 from mrta_rect_coverage.heuristics.population_alns import PopulationPairSolver
 from mrta_rect_coverage.heuristics.structural_search import (
     PairPortfolioSolver,
-    StructuralExecutor,
-    StructuralKernel,
 )
 from mrta_rect_coverage.visualization.plot_search import (
     plot_convergence_curve,
@@ -40,9 +31,6 @@ PAIRS = [
     ("random_destroy", "greedy_insertion"),
     ("bottleneck_route_destroy", "regret_k_insertion"),
 ]
-R4_C2_PAIR = ("r4_c2:destroy", "r4_c2:repair")
-
-
 def project_path(value: str | Path) -> Path:
     path = Path(value)
     return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
@@ -83,46 +71,6 @@ def requested_budget(config: dict, task_count: int) -> float:
     raise ValueError(f"未知 time_budget.policy: {policy}")
 
 
-def load_archived_candidate(archive_dir: Path) -> tuple[Path, str, dict]:
-    """Verify local r4_c2 identity, preserving the source exactly as archived."""
-    archive_path = archive_dir / "archive.json"
-    config_path = archive_dir / "config.json"
-    if not archive_path.is_file() or not config_path.is_file():
-        raise FileNotFoundError(
-            "缺少 run_001/archives: 需要 archive.json 和 config.json。"
-            " GitHub 的 .gitignore 排除了 outputs/；请从原实验机器找回完整归档。"
-        )
-    archive = json.loads(archive_path.read_text(encoding="utf-8"))
-    candidate = archive.get("r4_c2")
-    if not isinstance(candidate, dict) or candidate.get("valid") is not True:
-        raise ValueError("历史 archive.json 中不存在有效的 r4_c2 候选")
-    if candidate.get("pair") != list(R4_C2_PAIR):
-        raise ValueError("r4_c2 算子身份/相位与当前冻结组合不匹配")
-    source = candidate.get("source")
-    expected_hash = candidate.get("hash")
-    if not isinstance(source, str) or not isinstance(expected_hash, str):
-        raise ValueError("历史算子来源路径或 SHA256 缺失")
-    source_path = project_path(source)
-    if not source_path.is_relative_to(archive_dir.resolve()):
-        raise ValueError("历史候选源码必须位于指定的 run_001 归档目录内")
-    if not source_path.is_file():
-        raise FileNotFoundError(f"缺少历史候选源码: {source_path}")
-    actual_hash = file_sha256(source_path)
-    if actual_hash != expected_hash:
-        raise ValueError("r4_c2 历史候选 SHA256 与 archive.json 不一致；拒绝运行")
-
-    # The frozen deployment may select manual-only; this check verifies source
-    # identity only and does not misrepresent that selection as r4_c2.
-    freeze_path = archive_dir / "freeze.json"
-    if freeze_path.is_file():
-        freeze = json.loads(freeze_path.read_text(encoding="utf-8"))
-        frozen = freeze.get("sources", {}).get("r4_c2")
-        if isinstance(frozen, dict) and frozen.get("hash") != actual_hash:
-            raise ValueError("freeze.json 中 r4_c2 SHA256 与归档不一致")
-    study_config = json.loads(config_path.read_text(encoding="utf-8"))
-    return source_path, expected_hash, study_config
-
-
 def json_write(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -145,16 +93,9 @@ def run(args: argparse.Namespace) -> Path:
     cfg = read_yaml(config_path)
     solver_cfg = cfg["solver"]
     mode = args.mode or solver_cfg.get("mode", "manual")
-    if mode not in {"manual", "manual_pairs", "r4_c2",
-                    "population_manual_pairs", "population_r4_c2"}:
+    if mode not in {"manual", "manual_pairs", "population_manual_pairs"}:
         raise ValueError(f"不支持的 mode: {mode}")
-    use_population = mode.startswith("population_")
-    use_generated = mode in {"r4_c2", "population_r4_c2"}
-    if use_generated and not args.ack_timeout_only:
-        raise PermissionError(
-            "运行历史 LLM 生成代码需要明确确认：请阅读脚本说明后添加 --ack-timeout-only。"
-            " 历史执行器只提供超时子进程隔离，并非能力沙箱。"
-        )
+    use_population = mode == "population_manual_pairs"
 
     instance_path = project_path(cfg["instance_path"])
     if not instance_path.is_file():
@@ -207,47 +148,23 @@ def run(args: argparse.Namespace) -> Path:
         cls = ALNSSolver if mode == "manual" else PairPortfolioSolver
         solver = cls(instance, constructor=constructor, config=config)
 
-    kernels = {}
-    executors = {}
-    source_metadata = None
-    pairs = PAIRS + ([R4_C2_PAIR] if use_generated else [])
-    with ExitStack() as stack:
-        if mode in {"manual_pairs", "population_manual_pairs"}:
-            solver.set_pairs(pairs)
-        elif use_generated:
-            candidate_cfg = solver_cfg.get("generated_operator", {})
-            archive_dir = project_path(candidate_cfg.get("archive_dir", "outputs/structural_population/run_001"))
-            source, expected_sha, study_cfg = load_archived_candidate(archive_dir)
-            executor = stack.enter_context(
-                StructuralExecutor(source, expected_hash=expected_sha)
+    pairs = PAIRS
+    if mode != "manual":
+        solver.set_pairs(pairs)
+
+    setup_seconds = perf_counter() - run_started
+    if include_setup:
+        remaining = budget - setup_seconds
+        if remaining <= 0:
+            raise RuntimeError(
+                f"初始化耗时 {setup_seconds:.3f}s 已用尽 T{instance.task_count} "
+                f"总预算 {budget:.3f}s，请增大 seconds_per_task 或选择更大算例"
             )
-            kernel = StructuralKernel(
-                solver,
-                executor,
-                width=int(study_cfg["beam_width"]),
-                price_cap=int(study_cfg["price_cap"]),
-                record_features=bool(candidate_cfg.get("record_features", False)),
-            )
-            solver.add_kernel("r4_c2", kernel)
-            solver.set_pairs(pairs)
-            kernels["r4_c2"] = kernel
-            executors["r4_c2"] = executor
-            source_metadata = {"source": str(source), "sha256": expected_sha}
+        solver.config.max_runtime_seconds = remaining
 
-        setup_seconds = perf_counter() - run_started
-        if include_setup:
-            remaining = budget - setup_seconds
-            if remaining <= 0:
-                raise RuntimeError(
-                    f"初始化耗时 {setup_seconds:.3f}s 已用尽 T{instance.task_count} "
-                    f"总预算 {budget:.3f}s，请增大 seconds_per_task 或选择更大算例"
-                )
-            solver.config.max_runtime_seconds = remaining
+    result = solver.solve()
 
-        result = solver.solve()
-
-    # Include executor teardown in end-to-end time; this is measured separately
-    # from solve() and also charged to the research-style total budget.
+    # Measure end-to-end time separately from solve() for the total budget.
     runtime_before_verification = perf_counter() - run_started
 
     # Final feasibility and exact-cost verification are performed outside the
@@ -258,7 +175,7 @@ def run(args: argparse.Namespace) -> Path:
         raise AssertionError("独立 Route-DP 验证与求解器最优值不一致")
     verification_seconds = perf_counter() - verification_started
 
-    root_out = project_path(output_cfg.get("root_dir", "outputs/alns_llm_deploy"))
+    root_out = project_path(output_cfg.get("root_dir", "outputs/population_alns_v1"))
     run_name = (
         f"{instance_path.stem}_{mode}_seed{seed}_"
         f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')}"
@@ -275,7 +192,6 @@ def run(args: argparse.Namespace) -> Path:
         "instance_sha256": file_sha256(instance_path),
         "mode": mode,
         "pairs": [list(p) for p in pairs] if mode != "manual" else None,
-        "r4_c2": source_metadata,
         "config_path": str(config_path),
         "config_sha256": file_sha256(config_path),
         "robots": instance.robot_count,
@@ -324,10 +240,7 @@ def run(args: argparse.Namespace) -> Path:
         "timing_breakdown_seconds": result.timing_breakdown_seconds,
         "fallback_events": result.fallback_events,
         "incomplete_iteration_records": result.incomplete_iteration_records,
-        "executors_summary": {
-            name: {"calls": len(x.samples), "statuses": dict(Counter(s["status"] for s in x.samples))}
-            for name, x in executors.items()
-        },
+        "executors_summary": {},
     }
     json_write(out / "summary.json", report)
     json_write(out / "iterations.json", result.iteration_history)
@@ -371,11 +284,10 @@ def run(args: argparse.Namespace) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/alns_llm_deploy.yaml")
+    parser.add_argument("--config", default="configs/population_alns.yaml")
     parser.add_argument(
         "--mode",
-        choices=("manual", "manual_pairs", "r4_c2",
-                 "population_manual_pairs", "population_r4_c2"),
+        choices=("manual", "manual_pairs", "population_manual_pairs"),
         default=None,
     )
     parser.add_argument("--seconds-per-task", type=float, default=None,
@@ -384,8 +296,6 @@ def main() -> None:
                         help="覆盖 population.size，例如 --psize 10")
     parser.add_argument("--population-acceptance", choices=("all", "sa"), default=None,
                         help="all=整代父子选优，sa=先SA接纳再管理种群")
-    parser.add_argument("--ack-timeout-only", action="store_true",
-                        help="显式同意在仅有超时子进程隔离的环境运行已审核归档的 LLM 候选代码")
     parser.add_argument("--output-dir", default=None,
                         help="自定义新的结果文件夹；已存在时拒绝覆盖")
     args = parser.parse_args()

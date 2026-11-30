@@ -2,6 +2,10 @@
 
 Read the current normative documents first. Historical plans and experiment reports remain available for provenance but do not define today's research objective or authorize work.
 
+## Active implementation entry
+
+The maintained solver entry is `src/mrta_rect_coverage/experiments/structural_evolution_v3.py`; it controls LLM candidate generation and statistical racing over the independent Population-ALNS solver. `src/mrta_rect_coverage/experiments/racing.py` remains a separate utility module. Historical experiment controllers and their tests are stored under `../archive/`.
+
 ## Current Normative Documents
 
 | Document | Authority |
@@ -22,7 +26,7 @@ These documents describe a specific technical contract, model decision, or imple
 
 - [`instance_protocol.md`](instance_protocol.md), [`dataset_protocol.md`](dataset_protocol.md), [`instance_families.md`](instance_families.md): instance schema, generation protocol, and intrinsic family definitions. Read together with the current data README; their planned matrices are not all executed datasets.
 - [`llm_operator_evolution_spec.md`](llm_operator_evolution_spec.md): historical operator interface specification; separate specified behavior from implementation evidence.
-- [`operator_evolution.md`](operator_evolution.md): current structural population method, original-paper check, run_001 results, and legacy interfaces.
+- [`operator_evolution.md`](operator_evolution.md): historical structural population method, original-paper check, run_001 results, and legacy interfaces.
 - [`RUNBOOK.md`](RUNBOOK.md): runtime commands and environment notes; historical machine paths are examples only.
 - [`implementation_revision_alns_solver.md`](implementation_revision_alns_solver.md): scoped historical hash/equivalence record, not a general proof for later source revisions.
 - [`statistical_analysis_plan.md`](statistical_analysis_plan.md), [`reproducibility_checklist.md`](reproducibility_checklist.md), [`final_test_lockbox_protocol.md`](final_test_lockbox_protocol.md): statistical and lockbox technical references. Proposed hypotheses/conditions require a current study-specific protocol before use.

@@ -1,5 +1,5 @@
 # 单实例完整求解配置。保留仓库原有 configs/default.yaml 不变。
-# mode: manual (普通 B1), manual_pairs (两对手工算子), r4_c2 (两对手工 + 生成算子)
+# Population-ALNS over the two maintained manual Destroy/Repair pairs.
 instance_path: data/R2_T10_0.txt
 
 solver:
@@ -23,13 +23,6 @@ solver:
     acceptance_mode: all    # all = strict P parents + P children survivor selection
     diversity_weight: 0.15
     quality_gap: 0.12
-
-  generated_operator:
-    # 注意：此目录属于历史实验输出，普通 git clone 不包含它。
-    archive_dir: outputs/structural_population/run_001
-    # 只有 --ack-timeout-only 才允许加载并执行已归档的生成代码。
-    # 执行器是超时隔离的子进程，不是严格的能力安全沙箱。
-    record_features: false
 
 output:
   root_dir: outputs/population_alns_v1

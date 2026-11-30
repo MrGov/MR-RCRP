@@ -1,24 +1,116 @@
 """V3 LLM program evolution with instance-block racing and crash-safe solve cache.
 
-V3 inherits the verified V2 LLM provider, candidate contract, behavior probe,
-PopulationPairSolver run_one, and portfolio deployment. No LLM is called by
---prepare / --preview / --smoke / --race-selftest / --report.
+No LLM is called by --prepare / --preview / --smoke / --race-selftest / --report.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+import hashlib
+import inspect
+import json
 from pathlib import Path
+import random
 from statistics import mean
 from time import perf_counter
 
-from ..heuristics.structural_search import MANUAL_PAIRS
+from ..core.instance_loader import load_instance
+from ..core.models import MultiRobotSolution
+from ..heuristics.alns_solver import ALNSConfig, ALNSSolver
+from ..heuristics.population_alns import PopulationPairSolver
+from ..heuristics.structural_search import (
+    MANUAL_PAIRS, PairPortfolioSolver, StructuralExecutor, StructuralKernel,
+    reference_step,
+)
 from ..llm.operator_evolution.candidate_security import validate_candidate_source
+from ..llm.operator_evolution.langchain_provider import LangChainOperatorEvolutionProvider
+from ..llm.runtime.config import load_from_env
+from ..llm.runtime.client_factory import build_langchain_chat_model
 from .racing import BlockCache, atomic_json, stable_hash, statistical_prune, stratified_order
-from .structural_evolution_v2 import EvolutionV2
-from .structural_population import ROOT, Study, emit, read, save, sha
 
 
-class EvolutionV3(EvolutionV2):
+ROOT = Path(__file__).resolve().parents[3]
+DATA = ROOT / "data/structural_benchmark_v1"
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def save(path, data):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def emit(**values):
+    print(json.dumps(values, ensure_ascii=True), flush=True)
+
+
+def instance(entry):
+    if entry["split"] != "development":
+        raise ValueError("development inputs only")
+    if "input_path" in entry:
+        path = (ROOT / entry["input_path"]).resolve()
+        allowed = (ROOT / "outputs/structural_population/deploy_check_003/inputs").resolve()
+        if not path.is_relative_to(allowed):
+            raise ValueError("custom input escaped frozen check inputs")
+    else:
+        path = DATA / entry["path"]
+    if sha(path) != entry["sha256"]:
+        raise ValueError("instance hash mismatch")
+    return load_instance(path)
+
+
+CONTRACT = '''Implement one pure Python def search_step(features, rng). Return ONE JSON object
+{"name":"...", "description":"falsifiable structural hypothesis", "code":"complete Python source"}.
+Allowed import: math only. No IO, reflection, object attribute mutation, solver access or instance-ID memorization.
+The same program implements two phases. All input data are copies. You may define helper functions.
+DESTROY: features={phase:"destroy",routes:[[int task IDs]],costs:[exact route costs],remove_count:int,
+remove_limit:int,tasks:{STRING task ID:{robot,position,released,processing,min_processing,entry:[x,y],exit:[x,y],state,incoming}},
+windows:[{robot,tasks:[2 or 3 contiguous IDs],released,costs:[exact after JOINT removal],makespan}]}.
+Return a nonempty list of unique known task IDs, at most remove_limit. You choose actual removal size and set,
+can remove contiguous chains or scattered cross-robot tasks to allow joint reassignment and visit-order rebuilding.
+released is exact optimal-state route-cost saving, not additive across tasks. windows are exact joint removal outcomes.
+State IDs and task IDs are identifiers, not numeric features. incoming is actual depot/preceding-state transition cost.
+REPAIR: features={phase:"repair",depth:int,width:3,prices_remaining:int,
+branches:[{routes:[[IDs]],costs:[exact costs],remaining:[IDs],options:[{task,robot,position,cost,makespan,total,bottleneck}]}]}.
+ALL insertions of remaining tasks into every slot/robot are priced exactly on THAT branch's actual routes.
+Return 1..width dictionaries with EXACTLY {branch:int,task:int,robot:int,position:int}, each referencing an offered option.
+The host applies each chosen insertion to its parent branch, deduplicates resulting routes, then presents new exact
+options. You control which task is inserted next, where, and which competing reconstruction branches survive.
+You may retain branches for different tasks, assignments, orders or bottleneck transitions; no fixed depth-two rule.
+Every remaining task must eventually be inserted. The host returns lowest final makespan/total branch, then applies
+the common one-pass priced LS and SA. No local-improvement requirement. Candidate decisions must finish within 150ms;
+host price cap 80000, beam width 3. Budget completion uses deterministic greedy, counted and recorded. Avoid wide
+branching on every depth: final timed solve matters, including feature, subprocess and pricing overhead.
+No mandatory greedy incumbent or forced random fallback masks your algorithm. Invalid candidates are rejected.
+Destroy/repair phases can also be deployed separately with manual phases or another generated source.
+Return executable structural behavior, not a description or only a few changed coefficients.
+Research hypothesis (not established): entry/exit chains, joint removal prices and bottleneck migration can guide
+effective structural moves and complementary portfolios. Do not claim novelty for multiple operators or coevolution.
+'''
+
+
+class UniformPopulationPairSolver(PopulationPairSolver):
+    """PopulationPairSolver using uniform rather than adaptive pair selection."""
+
+    def _select_operators(self, context):
+        pair = self.rng.choice(self.pairs)
+        key = self.key(pair)
+        self._selected_pair = key
+        self._last_selection_action = key
+        self.deployment_stats[key]["attempts"] += 1
+        return *pair, "uniform"
+
+
+class EvolutionV3:
+    MODES = ("de_novo", "human_guided", "elite_improvement", "complementary")
+
     """Four LLM generation modes + *program-level* statistical racing."""
 
     def __init__(self, config_path: str | Path, *, resume: bool = False,
@@ -27,19 +119,50 @@ class EvolutionV3(EvolutionV2):
         supplied = read(config_path)
         if supplied.get("evaluation_engine") != "population_racing_v3":
             raise ValueError("V3 JSON requires evaluation_engine='population_racing_v3'")
-        # Call Study directly: EvolutionV2.__init__ deliberately requires V2.
-        Study.__init__(self, config_path, resume=resume)
+        self.cfg = supplied
+        if not (1 <= self.cfg["rounds"] <= 4
+                and 1 <= self.cfg["children_per_round"] <= 4
+                and self.cfg["max_requests"] <= 32):
+            raise ValueError("outside authorized limits")
+        self.out = ROOT / self.cfg["output_dir"]
+        if resume:
+            if read(self.out / "config.json") != self.cfg:
+                raise ValueError("resume config mismatch")
+        else:
+            self.out.mkdir(parents=True, exist_ok=False)
+            save(self.out / "config.json", self.cfg)
+            entries = read(DATA / "manifest.json")["entries"]
+            lookup = {entry["instance_id"]: entry for entry in entries}
+            chosen = {
+                role: [lookup[instance_id] for instance_id in self.cfg[role]]
+                for role in ("development", "reserved")
+            }
+            if any(entry["split"] != "development"
+                   for values in chosen.values() for entry in values):
+                raise ValueError("invalid split")
+            if set(self.cfg["development"]) & set(self.cfg["reserved"]):
+                raise ValueError("overlapping holdout")
+            save(self.out / "entries.json", chosen)
+            save(self.out / "source_hashes.json", {})
+        self.entries = read(self.out / "entries.json")
+        self.archive = read(self.out / "archive.json") if (self.out / "archive.json").exists() else {}
+        self.ledger = read(self.out / "requests.json") if (self.out / "requests.json").exists() else []
+        self.groups = read(self.out / "groups.json") if (self.out / "groups.json").exists() else {}
+        self.rng = random.Random(1102)
         self.selection_mode = "adaptive"
-        self._validate_config()  # Inherited V2 population configuration checks.
+        self._validate_config()
         self._validate_racing_config()
         self.retry_failed = retry_failed
 
         source_files = [
             Path(__file__),
             Path(__file__).with_name("racing.py"),
-            Path(__file__).with_name("structural_evolution_v2.py"),
+            ROOT / "src/mrta_rect_coverage/heuristics/alns_solver.py",
             ROOT / "src/mrta_rect_coverage/heuristics/population_alns.py",
             ROOT / "src/mrta_rect_coverage/heuristics/priced_local_search.py",
+            ROOT / "src/mrta_rect_coverage/heuristics/structural_search.py",
+            ROOT / "src/mrta_rect_coverage/llm/operator_evolution/candidate_security.py",
+            ROOT / "src/mrta_rect_coverage/llm/operator_evolution/persistent_candidate_execution.py",
         ]
         lock = self.out / "source_hashes.json"
         hashes = read(lock)
@@ -49,7 +172,7 @@ class EvolutionV3(EvolutionV2):
             atomic_json(lock, hashes)
         else:
             # Reject stale caching after ANY recorded algorithm source drift,
-            # including the base Study and StructuralKernel modules.
+            # including the controller and StructuralKernel modules.
             for key, recorded_sha in hashes.items():
                 path = ROOT / key
                 if not path.is_file() or sha(path) != recorded_sha:
@@ -80,6 +203,378 @@ class EvolutionV3(EvolutionV2):
                 raise RuntimeError("Existing Racing block order differs from frozen protocol")
         else:
             atomic_json(order_path, expected)
+
+    def _validate_config(self):
+        c = self.cfg
+        if not 1 <= int(c.get("population_size", 10)) <= 100:
+            raise ValueError("population_size must be between 1 and 100")
+        if c.get("population_acceptance", "all") not in {"all", "sa"}:
+            raise ValueError("population_acceptance must be 'all' or 'sa'")
+        if not (0 <= float(c.get("diversity_weight", .15)) <= 1):
+            raise ValueError("invalid diversity_weight")
+        if not (0 <= float(c.get("quality_gap", .12)) < 1):
+            raise ValueError("invalid quality_gap")
+        if float(c.get("seconds_per_task", 1.0)) <= 0:
+            raise ValueError("seconds_per_task must be positive")
+
+    def config(self, seed, seconds=None, iterations=None):
+        return ALNSConfig.enhanced(iterations=iterations, max_runtime_seconds=seconds,
+            random_seed=seed, priced_local_search=True, segment_length=10,
+            destroy_fraction=.2, capture_operator_states=False)
+
+    def seed(self):
+        if self.archive:
+            return
+        folder = self.out / "sources"
+        folder.mkdir()
+        for index, pair in enumerate(MANUAL_PAIRS):
+            name = f"manual_{index}"
+            source = "\n".join(inspect.getsource(getattr(ALNSSolver, "_" + method))
+                                 for method in pair)
+            path = folder / f"{name}.py"
+            path.write_text(source, encoding="utf-8")
+            self.archive[name] = {
+                "id": name, "origin": "manual", "parents": [],
+                "source": str(path.relative_to(ROOT)), "hash": sha(path),
+                "pair": list(pair), "valid": True, "operation": "seed",
+            }
+        path = folder / "reference.py"
+        path.write_text(inspect.getsource(reference_step).replace(
+            "def reference_step(", "def search_step("), encoding="utf-8")
+        self.archive["reference"] = {
+            "id": "reference", "origin": "deterministic", "parents": [],
+            "source": str(path.relative_to(ROOT)), "hash": sha(path),
+            "pair": ["reference:destroy", "reference:repair"], "valid": True,
+            "operation": "seed",
+        }
+        self.persist()
+
+    def attach(self, solver, pairs, stack, record=False, reference_executor=False):
+        kernels = {}
+        executors = {}
+        ids = sorted({name.split(":")[0] for pair in pairs for name in pair if ":" in name})
+        for name in ids:
+            record_data = self.archive[name]
+            if sha(ROOT / record_data["source"]) != record_data["hash"]:
+                raise ValueError("source drift")
+            if name == "reference" and not reference_executor:
+                policy = reference_step
+            else:
+                policy = stack.enter_context(StructuralExecutor(
+                    ROOT / record_data["source"], expected_hash=record_data["hash"]))
+                executors[name] = policy
+            kernel = StructuralKernel(solver, policy, width=self.cfg["beam_width"],
+                price_cap=self.cfg["price_cap"], record_features=record)
+            solver.add_kernel(name, kernel)
+            kernels[name] = kernel
+        solver.set_pairs(pairs)
+        return kernels, executors
+
+    def best_group(self, labels=None):
+        values = [group for key, group in self.groups.items()
+                  if group["valid"] and (labels is None or key in labels)]
+        best = min(group["score"] for group in values)
+        close = [group for group in values if group["score"] <= best + .0005]
+        return min(close, key=lambda group: (
+            len({name.split(":")[0] for pair in (group["pairs"] or [])
+                 for name in pair if ":" in name}),
+            len(group["pairs"] or MANUAL_PAIRS), group["score"], group["label"]))
+
+    def run_one(self, e, seed, pairs, *, reference_executor=False):
+        """Population evaluation: full N*seconds_per_task search, setup excluded.
+
+        'pairs=None' is a separate B1 diagnostic; V2's 'manual' baseline uses
+        exactly ONE fixed manual pair under the same PopulationPairSolver.
+        """
+        t0 = perf_counter()
+        allowance = float(self.cfg["seconds_per_task"]) * int(e["n_tasks"])
+        solver = None
+        result = None
+        error = None
+        setup = None
+        kernels = {}
+        executors = {}
+        try:
+            inst = instance(e)
+            conf = self.config(seed, seconds=allowance, iterations=None)
+            if pairs is None:
+                solver = ALNSSolver(inst, constructor=self.cfg["constructor"], config=conf)
+            else:
+                solver_type = (UniformPopulationPairSolver if self.selection_mode == "uniform"
+                               else PopulationPairSolver)
+                solver = solver_type(
+                    inst, constructor=self.cfg["constructor"], config=conf,
+                    population_size=int(self.cfg.get("population_size", 10)),
+                    diversity_weight=float(self.cfg.get("diversity_weight", .15)),
+                    quality_gap=float(self.cfg.get("quality_gap", .12)),
+                    acceptance_mode=self.cfg.get("population_acceptance", "all"),
+                )
+            with ExitStack() as stack:
+                if pairs is not None:
+                    kernels, executors = self.attach(solver, pairs, stack,
+                        reference_executor=reference_executor)
+                setup = perf_counter() - t0
+                # Population initialization takes place inside solve(); its time
+                # is separately recorded and not subtracted from ALNS search budget.
+                assert solver.config.iterations is None
+                assert solver.config.max_runtime_seconds == allowance
+                result = solver.solve()
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        elapsed = perf_counter() - t0
+        solve_seconds = result.runtime_seconds if result is not None else None
+        row = {
+            "instance_id": e["instance_id"], "seed": seed,
+            "budget_seconds": allowance, "budget_scope": "search_only",
+            "setup_seconds": setup if setup is not None else elapsed,
+            "end_to_end_seconds": elapsed,
+            "overshoot_seconds": max(0.0, solve_seconds - allowance) if solve_seconds is not None else None,
+            "non_search_seconds": max(0.0, elapsed - solve_seconds) if solve_seconds is not None else elapsed,
+            "error": error, "valid": result is not None,
+            "pairs": pairs, "selection_mode": self.selection_mode,
+            "config": asdict(solver.config) if solver is not None else None,
+            "executors": {name: executor.samples for name, executor in executors.items()},
+            "kernel_summary": {name: {
+                "calls": len(kernel.records),
+                "prices": sum(rec.get("price_requests", rec.get("prices", 0)) for rec in kernel.records),
+                "budget_completions": sum(
+                    bool(rec.get("status") == "budget_exhausted" or rec.get("budget_stop", False))
+                    for rec in kernel.records
+                ),
+            } for name, kernel in kernels.items()},
+        }
+        if result is not None:
+            row.update({
+                "makespan": result.best_evaluation.makespan,
+                "routes": result.best_solution.routes,
+                "initial": result.initial_makespan,
+                "iterations": result.iterations_completed,
+                "iterations_attempted": result.iterations_completed + result.incomplete_iterations,
+                "incomplete_iterations": result.incomplete_iterations,
+                "incomplete_iteration_records": result.incomplete_iteration_records,
+                "solve_seconds": result.runtime_seconds,
+                "population_initialization_seconds": getattr(result, "population_initialization_seconds", 0),
+                "generations_completed": getattr(result, "generations_completed", None),
+                "generations_attempted": getattr(result, "generations_attempted", None),
+                "population_size_effective": getattr(result, "effective_population_size", None),
+                "valid": solver._is_valid_full_solution(result.best_solution),
+                "dp": solver.route_dp.statistics(),
+                "pricing": solver.insertion_pricer.statistics(),
+                "pair_stats": getattr(solver, "deployment_stats", {}),
+                "fallbacks": result.fallback_events,
+                "structural_work": {
+                    "policy_calls": sum(sum(r.get("policy_calls", 0) for r in k.records) for k in kernels.values()),
+                    "price_requests": sum(sum(r.get("price_requests", 0) for r in k.records) for k in kernels.values()),
+                },
+                "history": result.iteration_history,
+                "population_history": getattr(result, "population_history", []),
+            })
+        return row
+
+    def behavior(self, name):
+        """Fixed deterministic behavior probe; supports any positive seed count."""
+        record = self.archive[name]
+        path = self.out / "behavior" / f"{name}.json"
+        if path.exists():
+            return read(path)
+        rows = []
+        try:
+            manual_rows = read(self.out / "development" / "manual.json")["rows"]
+            manual_map = {(x["instance_id"], x["seed"]): x for x in manual_rows}
+            with ExitStack() as stack:
+                if name == "reference":
+                    policy = reference_step
+                else:
+                    policy = stack.enter_context(StructuralExecutor(
+                        ROOT / record["source"], expected_hash=record["hash"]))
+                for index, e in enumerate(self.entries["development"][:3]):
+                    solver = PairPortfolioSolver(instance(e), config=self.config(71 + index, iterations=1))
+                    baseline = manual_map[(e["instance_id"], self.cfg["seeds"][0])]
+                    state = (solver.initial_solution if index == 0
+                             else MultiRobotSolution(routes=baseline["routes"]))
+                    initial = solver.solution_evaluator.evaluate(state)
+                    kernel = StructuralKernel(solver, policy,
+                        width=int(self.cfg["beam_width"]),
+                        price_cap=int(self.cfg["price_cap"]),
+                        record_features=(index == 0))
+                    partial, removed = kernel.destroy(
+                        state, initial, max(2, int(.2 * e["n_tasks"])))
+                    repaired = kernel.repair(partial, removed,
+                        solver.solution_evaluator.evaluate_partial(partial))
+                    final = solver.solution_evaluator.evaluate(repaired)
+                    rows.append({"instance_id": e["instance_id"],
+                                 "remove": removed, "routes": repaired.routes,
+                                 "before": initial.makespan, "after": final.makespan,
+                                 "costs": final.per_robot_costs,
+                                 "events": kernel.events,
+                                 "record": kernel.records[-1] if kernel.records else {}})
+            fingerprint = hashlib.sha256(json.dumps(
+                [(x["remove"], x["routes"]) for x in rows],
+                separators=(",", ":")).encode()).hexdigest()
+            data = {"valid": True, "rows": rows, "fingerprint": fingerprint}
+        except Exception as exc:
+            data = {"valid": False, "rows": rows,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        save(path, data)
+        return data
+
+    def _mode_schedule(self, round_id, population):
+        # In round one there is no successful LLM elite to improve.
+        if round_id == 1 or not population:
+            return ["de_novo", "human_guided", "de_novo", "human_guided"]
+        return list(self.MODES)
+
+    def _parents_for_mode(self, mode, population):
+        if mode == "human_guided":
+            return ["reference"]
+        if mode == "elite_improvement" and population:
+            return [population[0]]
+        # 'de_novo' and 'complementary' have no inherited code.
+        return []
+
+    def build_prompt(self, name, round_id, mode, parents, repair_error=None):
+        if mode not in self.MODES:
+            raise ValueError(f"unknown generation mode: {mode}")
+        # Original contract is reused for AST and feature compatibility, but
+        # the old statement about one-pass LS and SA is no longer correct.
+        contract = CONTRACT.replace(
+            "the common one-pass priced LS and SA",
+            "the configured priced local search and population survivor selection",
+        )
+        note = (
+            "\nEVALUATION ENVIRONMENT (authoritative): generational PopulationPairSolver, "
+            f"P={int(self.cfg['population_size'])}, "
+            f"acceptance_mode={self.cfg.get('population_acceptance','all')}; "
+            "time-limited N*seconds_per_task search with setup separately recorded. "
+            "The candidate is deployed as the ONLY fixed Destroy/Repair pair for "
+            "candidate evaluation. Do not design around operator selection roulette. "
+            "The host conducts priced local search, typically with a task-count "
+            "improvement limit; there is no required online LLM call. "
+            "Optimize end-to-end timed makespan, not only one-step repair cost.\n"
+        )
+        if mode == "de_novo":
+            # No inherited source code, reference trace, or action examples.
+            mode_note = ("DE NOVO: invent a distinct valid strategy from the mathematical "
+                         "features and interface; do not require or imitate reference code.")
+        elif mode == "human_guided":
+            mode_note = ("HUMAN GUIDED: use the given deterministic reference only as "
+                         "technical inspiration; explain what is structurally changed.")
+        elif mode == "elite_improvement":
+            mode_note = ("ELITE IMPROVEMENT: improve the supplied successful LLM "
+                         "parent's behavior using concrete development failures; do "
+                         "not merely retune scalar weights.")
+        else:
+            mode_note = ("COMPLEMENTARY: independently design a different behavior "
+                         "addressing the weaknesses of the current top LLM pairs. "
+                         "No parent source is provided. It must stand alone as a "
+                         "complete Destroy/Repair strategy.")
+        prompt = contract + note + "\nMODE: " + mode + "\n" + mode_note + "\n"
+        for parent in parents:
+            record = self.archive[parent]
+            prompt += (f"\nGUIDANCE SOURCE {parent} ({record['origin']}):\n"
+                       + (ROOT / record["source"]).read_text(encoding="utf-8") + "\n")
+        if mode in {"elite_improvement", "complementary"}:
+            summary = []
+            for parent_id in self.survivors()[:5]:
+                record = self.archive[parent_id]
+                group = self.groups[record["group"]]
+                summary.append({"id": parent_id, "description": record.get("description"),
+                                "score": group["score"],
+                                "relative_by_instance": group["relative_by_instance"]})
+            prompt += "\nDEVELOPMENT FEEDBACK (no reserved data):\n" + json.dumps(
+                summary, ensure_ascii=False, separators=(",", ":")) + "\n"
+        if mode == "human_guided":
+            behavior = self.out / "behavior" / "reference.json"
+            if behavior.is_file():
+                trace = read(behavior)
+                if trace.get("valid") and trace.get("rows"):
+                    prompt += "\nMEASURED REFERENCE SUMMARY:\n" + json.dumps(
+                        [{k: row.get(k) for k in ("instance_id", "before", "after", "remove")}
+                         for row in trace["rows"][:2]], separators=(",", ":")) + "\n"
+        if repair_error:
+            old = self.archive[name]
+            prompt += ("\nENGINEERING REPAIR: fix actual error " + repair_error
+                       + "\nFailed code:\n"
+                       + (ROOT / old["source"]).read_text(encoding="utf-8"))
+        return prompt
+
+    def request(self, name, round_id, operation, parents, repair_error=None):
+        """This is the paid-provider boundary: --prepare/--preview do not enter."""
+        if len(self.ledger) >= self.cfg["max_requests"]:
+            return None
+        # Validate provider setup BEFORE allocating a request directory.
+        runtime = replace(load_from_env(), max_retries=0, temperature=None,
+                          max_output_tokens=int(self.cfg["max_output_tokens"]))
+        if runtime.provider not in {"langchain_openai_compatible", "langchain"}:
+            raise ValueError("real provider required")
+        folder = self.out / "requests" / f"{len(self.ledger)+1:02d}_{name}"
+        folder.mkdir(parents=True, exist_ok=False)
+        prompt = self.build_prompt(name, round_id, operation, parents, repair_error)
+        prompt_file = folder / "prompt.txt"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        provider = LangChainOperatorEvolutionProvider(
+            build_langchain_chat_model(runtime), raw_response_dir=folder,
+            requested_temperature=None)
+        log = {"request": len(self.ledger)+1, "candidate": name, "round": round_id,
+               "operation": operation, "parents": parents, "repair": bool(repair_error),
+               "model": runtime.model, "provider": runtime.provider,
+               "prompt_hash": sha(prompt_file), "max_output_tokens": runtime.max_output_tokens,
+               "status": "started", "max_retries": 0}
+        self.ledger.append(log)
+        save(self.out / "requests.json", self.ledger)
+        emit(stage="request", candidate=name, operation=operation, number=log["request"])
+        started = perf_counter()
+        try:
+            if operation in {"de_novo", "human_guided"} and not repair_error:
+                drafts = provider.generate_operator_candidates(prompt, n=1,
+                    operator_type="structural", round_id=round_id)
+            else:
+                drafts = provider.revise_operator_candidates(prompt, {}, n=1,
+                    operator_type="structural", round_id=round_id)
+            log.update(status="success" if drafts else "parse_failure",
+                       metadata=provider.last_call_metadata)
+        except Exception as exc:
+            drafts = []
+            log.update(status="provider_failure", error_type=type(exc).__name__,
+                       status_code=getattr(exc, "status_code", None))
+        log["seconds"] = perf_counter() - started
+        save(self.out / "requests.json", self.ledger)
+        if not drafts:
+            return None
+        draft = drafts[0]
+        source = folder / "candidate.py"
+        source.write_text(draft.code, encoding="utf-8")
+        old = self.archive.get(name)
+        record = {"id": name, "origin": "llm", "parents": parents,
+                  "parent_hashes": [self.archive[x]["hash"] for x in parents],
+                  "round": round_id, "operation": operation,
+                  "description": draft.description,
+                  "source": str(source.relative_to(ROOT)), "hash": sha(source),
+                  "pair": [name + ":destroy", name + ":repair"],
+                  "request": log["request"], "valid": False,
+                  "prior_source": old["source"] if repair_error and old else None}
+        save(folder / "lineage.json", record)
+        self.archive[name] = record
+        self.persist()
+        return record
+
+    def _compare_pairs(self):
+        """Only after single-pair evolution, test uniform versus adaptive pairing."""
+        valid = [self.archive[name] for name in self.survivors()]
+        if len(valid) < 2:
+            return []
+        first = valid[0]
+        first_vec = self.groups[first["group"]]["relative_by_instance"]
+        others = [a for a in valid if a["id"] != first["id"]]
+        other = min(others, key=lambda a: (
+            mean(min(x, y) for x, y in zip(
+                first_vec, self.groups[a["group"]]["relative_by_instance"])),
+            self.groups[a["group"]]["score"], a["id"],
+        ))
+        selected_pairs = [first["pair"], other["pair"]]
+        self.evaluate("pool2_uniform", selected_pairs)
+        self.evaluate("pool2_adaptive", selected_pairs)
+        return ["pool2_uniform", "pool2_adaptive"]
 
     def persist(self):
         """Persist linked archive/group indexes atomically for resumability."""

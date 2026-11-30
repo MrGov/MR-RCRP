@@ -1,8 +1,8 @@
 # MR-RCRP Research Solver
 
-This repository studies an LLM-assisted evolutionary-computation method for multi-robot rectangular coverage scheduling. The LLM generates or revises ALNS operators offline; ALNS searches task assignments and visit orders; Exact Route-DP selects coverage states and evaluates fixed routes. The objective is makespan under the model documented in [`docs/modeling_decisions.md`](docs/modeling_decisions.md).
+The active research pipeline has one upper-level controller, **V3 LLM Evolution + Statistical Racing**, and one lower-level solver, **Population-ALNS**. Candidate programs are checked for source safety and behavior before racing; the exact Route-DP evaluator and existing search safeguards remain in the solving path.
 
-## Run
+## Run the baseline
 
 From this project directory with Python 3.11+ and dependencies installed:
 
@@ -11,71 +11,38 @@ $env:PYTHONPATH='src'
 python -m mrta_rect_coverage.main --config configs/default.yaml
 ```
 
-`configs/default.yaml` runs the configured B1 ALNS solver on its development/smoke instance and writes visualization output beneath `outputs/`. For an explicit E12 literature-comparison development run, see the command and fixed sample description in [`docs/experiment_protocol.md`](docs/experiment_protocol.md). Do not use that command with test split inputs.
-
-The current structural-population experiment is described in
-[`docs/operator_evolution.md`](docs/operator_evolution.md). Its bounded real-call
-entry point is:
+## Run V3 without model calls
 
 ```powershell
 $env:PYTHONPATH='src'
-python -m mrta_rect_coverage.experiments.structural_population --config configs/structural_population.json
+python -m mrta_rect_coverage.experiments.structural_evolution_v3 --config configs/structural_evolution_population_v3_debug.json --prepare
+python -m mrta_rect_coverage.experiments.structural_evolution_v3 --config configs/structural_evolution_population_v3_debug.json --preview
+python -m mrta_rect_coverage.experiments.structural_evolution_v3 --config configs/structural_evolution_population_v3_debug.json --smoke
+python -m mrta_rect_coverage.experiments.structural_evolution_v3 --config configs/structural_evolution_population_v3_debug.json --race-selftest
 ```
 
-An existing output directory is refused unless `--resume` is explicit. Resume
-uses recorded requests and completed evaluations; it does not retry uncertain
-provider calls. `configs/structural_population.json` freezes the current batch's
-data, budgets and 32-request ceiling. Frozen deployment can be replayed without
-model calls using `python -m mrta_rect_coverage.experiments.structural_deploy --help`.
+`--resume` runs the configured evolution and may call the configured LLM provider. Use it only for an explicitly approved real-provider run. `--report` reads an existing frozen run. `--retry-failed` is an explicit option for `--resume` that preserves prior failed block records.
 
-The corrected shared-budget full-solve review (no LLM calls) is reproducible
-from the frozen `run_001` archive with:
+## Run Population-ALNS directly
 
 ```powershell
-$env:PYTHONPATH='src'
-python -m mrta_rect_coverage.experiments.structural_review
+python scripts/run_alns_deploy.py --config configs/population_alns.yaml --mode population_manual_pairs --seconds-per-task 0.01
 ```
 
-It writes to `outputs/structural_population/review_002/`, resumes completed
-groups, records implementation and candidate hashes, and labels the previously
-viewed stage instances as development regressions.
+The command writes a new run beneath the configured `outputs/` directory. It never overwrites an existing run.
 
-The frozen executor optimization and 48-solve new development check use no model
-calls and can be reproduced with:
+## Debugging
 
-```powershell
-$env:PYTHONPATH='src'
-python -m mrta_rect_coverage.experiments.structural_deploy_check
-```
+The three maintained VS Code launch entries cover the baseline, direct Population-ALNS, and V3. The V3 entry offers five no-call modes and `--resume`, which may call the configured LLM provider. See [`.vscode/launch.json`](.vscode/launch.json). V3 also supports `--retry-failed` with `--resume` from the terminal.
 
-The first run freezes generated input identities, source hashes, seeds, budgets
-and four comparison groups under `outputs/structural_population/deploy_check_003/`.
-It resumes only results with that exact configuration hash. These generated
-development checks do not access the official benchmark test split.
+## Project structure and evidence
 
-## Documentation
+- `src/mrta_rect_coverage/experiments/structural_evolution_v3.py`: sole upper-level algorithm controller.
+- `src/mrta_rect_coverage/experiments/racing.py`: independent block cache and statistical racing utilities.
+- `src/mrta_rect_coverage/experiments/benchmark_runner.py` and `dataset_protocol.py`: standalone baseline and dataset utilities.
+- `src/mrta_rect_coverage/heuristics/`: current ALNS and Population-ALNS solvers.
+- `src/mrta_rect_coverage/core/`: model, evaluator, Route-DP, pricing, and state generation.
+- `src/mrta_rect_coverage/llm/`: provider, prompt, source security, and candidate execution modules.
+- `archive/`: historical experiment implementations, tests, and configurations kept for provenance.
 
-The completed construction follow-up to `external_location_004` is runnable
-without model calls:
-
-```powershell
-$env:PYTHONPATH='src'
-python -m mrta_rect_coverage.experiments.constructor_followup --stage run
-python -m mrta_rect_coverage.experiments.constructor_attribution
-```
-
-It retains frozen r4_c2 and its two manual pairs, changes only initialization,
-and compares 24 new complete solves with the 48 matching historical controls.
-The second command is a limited native-reference check on T100/dispersed T40.
-Both resume hash-matched records. See the
-[results and decision](outputs/structural_population/constructor_followup_005/REPORT.md).
-The initializer is opt-in research code; it does not replace the default.
-
-Start with [`docs/README.md`](docs/README.md), then read:
-
-1. [`docs/research_positioning.md`](docs/research_positioning.md) for the single current research objective and claim boundaries.
-2. [`docs/program_status_and_design.md`](docs/program_status_and_design.md) for implementation facts, experiment evidence and unresolved checks.
-3. [`docs/modeling_decisions.md`](docs/modeling_decisions.md) for the mathematical model.
-4. [`docs/experiment_protocol.md`](docs/experiment_protocol.md) and [`data/README.md`](data/README.md) before interpreting or running experiments.
-
-`AGENTS.md` gives repository-wide engineering guidance. Historical plans, reports, and raw experiment outputs remain available for provenance; their status is indexed in `docs/README.md`.
+Read [`docs/README.md`](docs/README.md), then [`docs/research_positioning.md`](docs/research_positioning.md), [`docs/program_status_and_design.md`](docs/program_status_and_design.md), and [`docs/modeling_decisions.md`](docs/modeling_decisions.md). Historical outputs, generated candidate source, manifests, and failed candidate records remain research data and are not part of code cleanup.

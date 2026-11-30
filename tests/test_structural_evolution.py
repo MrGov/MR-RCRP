@@ -12,6 +12,44 @@ from mrta_rect_coverage.llm.operator_evolution.candidate_security import validat
 
 ROOT = Path(__file__).resolve().parents[1]
 
+def test_v3_controller_has_no_legacy_controller_imports_or_bases():
+    import ast
+    import inspect
+    from mrta_rect_coverage.experiments.structural_evolution_v3 import EvolutionV3
+
+    source = Path(inspect.getfile(EvolutionV3)).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported_modules = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    imported_modules.update(
+        node.module or ""
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+    )
+
+    assert EvolutionV3.__bases__ == (object,)
+    assert not any(name.endswith("structural_evolution_v2") for name in imported_modules)
+    assert not any(name.endswith("structural_population") for name in imported_modules)
+
+
+def test_v3_de_novo_prompt_matches_the_frozen_v2_prompt():
+    import hashlib
+    from mrta_rect_coverage.experiments.structural_evolution_v3 import EvolutionV3
+
+    controller = object.__new__(EvolutionV3)
+    controller.cfg = {"population_size": 10, "population_acceptance": "all"}
+    controller.archive = {}
+    controller.groups = {}
+    prompt = controller.build_prompt("preview_r1_c1", 1, "de_novo", [])
+
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "bc3cc960d69d63b9c01f5717ee21819955943d39169247c86da6db86dca03f4f"
+    )
+
 def solver(iterations=5):
     return PairPortfolioSolver(load_instance(ROOT/'data/R2_T10_0.txt'),
         config=ALNSConfig.enhanced(iterations=iterations, random_seed=23))
@@ -70,14 +108,16 @@ def test_executor_isolated_timeout_and_cleanup(tmp_path):
     assert ex.backend._process is None
 
 def test_survival_retains_instance_specialist_and_discards_weak(tmp_path):
-    from mrta_rect_coverage.experiments.structural_population import Study
-    study=object.__new__(Study)
+    from mrta_rect_coverage.experiments.structural_evolution_v3 import EvolutionV3
+    study=object.__new__(EvolutionV3)
     study.cfg={'population_quality_floor':.05,'population_capacity':10}
     study.entries={'development':[{},{}]}
-    study.archive={n:{'id':n,'origin':'llm','valid':True,'group':n} for n in ['elite','specialist','weak']}
-    study.groups={'elite':{'score':-.03,'mean_relative':-.03,'relative_by_instance':[-.05,-.01]},
-                  'specialist':{'score':0.,'mean_relative':0.,'relative_by_instance':[.04,-.04]},
-                  'weak':{'score':.1,'mean_relative':.1,'relative_by_instance':[-.01,.21]}}
+    study.archive={n:{'id':n,'origin':'llm','valid':True,
+                      'evaluation_status':'fully_evaluated','group':n}
+                   for n in ['elite','specialist','weak']}
+    study.groups={'elite':{'valid':True,'score':-.03,'mean_relative':-.03,'relative_by_instance':[-.05,-.01]},
+                  'specialist':{'valid':True,'score':0.,'mean_relative':0.,'relative_by_instance':[.04,-.04]},
+                  'weak':{'valid':True,'score':.1,'mean_relative':.1,'relative_by_instance':[-.01,.21]}}
     members=study.survivors()
     assert 'elite' in members and 'specialist' in members and 'weak' not in members
 

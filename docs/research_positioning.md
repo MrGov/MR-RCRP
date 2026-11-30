@@ -1,5 +1,7 @@
 # Current Research Positioning
 
+**Active code path (2026-11-30):** the maintained upper-level controller is V3 LLM Evolution + Statistical Racing in `experiments/structural_evolution_v3.py`, with Population-ALNS as its lower-level solver. This identifies the current implementation entry; the experiment records below retain their original scope, outcomes, and limitations.
+
 ## Objective
 
 **面向入口—出口状态与任务分配、访问顺序相互耦合的多机器人矩形覆盖调度问题，设计具有可验证创新增量的 LLM 辅助进化计算求解方法。**
@@ -18,7 +20,7 @@ The implemented solver separates three responsibilities:
 
 The repository contains real provider-backed candidate records and deployment integrations alongside manual baselines. It has exercised initial generation, feedback-driven revision, candidate selection, and fixed-source deployment. These are implemented stages of the offline operator pipeline; their existence does not by itself establish that evolution improves end-to-end makespan or that a particular feedback mechanism is novel.
 
-The current 2026-11-02 method evolves structural destruction and reconstruction
+The previous 2026-11-02 method evolved structural destruction and reconstruction
 programs using exact state-chain and joint-action evidence, then evaluates small
 explicit destroy-repair deployments under matched complete-solve budgets.
 Initialization, acceptance and priced local search are fixed. The candidate

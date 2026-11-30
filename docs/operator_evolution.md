@@ -1,5 +1,7 @@
 # Offline Operator Evolution
 
+**Historical record:** the former `structural_population` / run_001 runner and its configuration are archived. This page preserves the method and results but is not the active algorithm entry point. The maintained upper-level controller is `src/mrta_rect_coverage/experiments/structural_evolution_v3.py`.
+
 **2026-11-04 follow-up:** the population/archive/portfolio method below is retained;
 `constructor_followup_005` adds no candidate and makes zero model requests. Its
 sole change is an opt-in deterministic work/travel exact-insertion initializer
@@ -14,7 +16,7 @@ search under one shared allowance; it is not yet implemented. Current evidence
 and the default decision are in `program_status_and_design.md` and the
 [follow-up report](../outputs/structural_population/constructor_followup_005/REPORT.md).
 
-## Current method: structural population and deployment selection (2026-11-02)
+## Historical method: structural population and deployment selection (2026-11-02)
 
 This section supersedes the repair-first scope below for the current batch. The
 research hypothesis is that exact entry/exit chains, joint removal costs and

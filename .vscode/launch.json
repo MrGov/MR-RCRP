@@ -1,0 +1,54 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "MR-RCRP: ALNS baseline",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "mrta_rect_coverage.main",
+      "args": ["--config", "configs/default.yaml"],
+      "cwd": "${workspaceFolder}",
+      "env": {"PYTHONPATH": "${workspaceFolder}/src"},
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "MR-RCRP: Population-ALNS",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/scripts/run_alns_deploy.py",
+      "args": [
+        "--config", "configs/population_alns.yaml",
+        "--mode", "population_manual_pairs",
+        "--seconds-per-task", "0.01"
+      ],
+      "cwd": "${workspaceFolder}",
+      "env": {"PYTHONPATH": "${workspaceFolder}/src"},
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "MR-RCRP: V3 upper controller",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "mrta_rect_coverage.experiments.structural_evolution_v3",
+      "args": [
+        "--config", "configs/structural_evolution_population_v3_debug.json",
+        "${input:v3NoCallMode}"
+      ],
+      "cwd": "${workspaceFolder}",
+      "env": {"PYTHONPATH": "${workspaceFolder}/src"},
+      "console": "integratedTerminal",
+      "justMyCode": false
+    }
+  ],
+  "inputs": [
+    {
+      "id": "v3NoCallMode",
+      "type": "pickString",
+      "description": "Select V3 mode; --resume can call the configured LLM provider",
+      "options": ["--preview", "--prepare", "--smoke", "--race-selftest", "--report", "--resume"],
+      "default": "--prepare"
+    }
+  ]
+}
