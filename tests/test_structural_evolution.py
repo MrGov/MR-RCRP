@@ -36,6 +36,39 @@ def test_v3_controller_has_no_legacy_controller_imports_or_bases():
     assert not any(name.endswith("structural_population") for name in imported_modules)
 
 
+def test_resume_rejects_source_set_and_hash_changes(tmp_path, monkeypatch):
+    from mrta_rect_coverage.experiments import structural_evolution_v3 as v3
+
+    monkeypatch.setattr(v3, "ROOT", tmp_path)
+    source = tmp_path / "solver.py"
+    source.write_text("VERSION = 1\n", encoding="utf-8")
+    expected = ("solver.py",)
+    recorded = {"solver.py": v3.sha(source)}
+
+    v3.verify_source_hashes(expected, recorded)
+    with pytest.raises(RuntimeError, match="Source file set changed"):
+        v3.verify_source_hashes(expected, {})
+    with pytest.raises(RuntimeError, match="Source file set changed"):
+        v3.verify_source_hashes(expected, {**recorded, "new.py": "unused"})
+
+    source.write_text("VERSION = 2\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Source drift"):
+        v3.verify_source_hashes(expected, recorded)
+
+    source.write_text("VERSION = 1\n", encoding="utf-8")
+    source.unlink()
+    with pytest.raises(RuntimeError, match="Source drift"):
+        v3.verify_source_hashes(expected, recorded)
+
+
+def test_v3_source_manifest_is_sorted_complete_and_local():
+    from mrta_rect_coverage.experiments.structural_evolution_v3 import SOURCE_FILES, ROOT
+
+    assert SOURCE_FILES == tuple(sorted(set(SOURCE_FILES)))
+    assert all((ROOT / path).is_file() for path in SOURCE_FILES)
+    assert all(not path.startswith(("archive/", "tests/")) for path in SOURCE_FILES)
+
+
 def test_v3_de_novo_prompt_matches_the_frozen_v2_prompt():
     import hashlib
     from mrta_rect_coverage.experiments.structural_evolution_v3 import EvolutionV3

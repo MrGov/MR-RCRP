@@ -33,6 +33,56 @@ from .racing import BlockCache, atomic_json, stable_hash, statistical_prune, str
 ROOT = Path(__file__).resolve().parents[3]
 DATA = ROOT / "data/structural_benchmark_v1"
 
+# Static local-import closure for the V3 experiment and its Population-ALNS,
+# structural execution, evaluation, and provider call paths. Package initializers
+# are included because Python executes them while importing submodules. Historical
+# exports reached only through those initializers are intentionally not treated
+# as algorithm dependencies. Candidate source bytes and dataset inputs have their
+# own existing hash records.
+SOURCE_FILES = tuple(sorted({
+    "src/mrta_rect_coverage/__init__.py",
+    "src/mrta_rect_coverage/core/__init__.py",
+    "src/mrta_rect_coverage/core/cost_matrix.py",
+    "src/mrta_rect_coverage/core/dp_evaluator.py",
+    "src/mrta_rect_coverage/core/enums.py",
+    "src/mrta_rect_coverage/core/incremental_route.py",
+    "src/mrta_rect_coverage/core/instance_loader.py",
+    "src/mrta_rect_coverage/core/models.py",
+    "src/mrta_rect_coverage/core/solution_evaluator.py",
+    "src/mrta_rect_coverage/core/state_generator.py",
+    "src/mrta_rect_coverage/experiments/__init__.py",
+    "src/mrta_rect_coverage/experiments/racing.py",
+    "src/mrta_rect_coverage/experiments/structural_evolution_v3.py",
+    "src/mrta_rect_coverage/heuristics/__init__.py",
+    "src/mrta_rect_coverage/heuristics/alns_solver.py",
+    "src/mrta_rect_coverage/heuristics/baseline_solver.py",
+    "src/mrta_rect_coverage/heuristics/constructors.py",
+    "src/mrta_rect_coverage/heuristics/decision_audit.py",
+    "src/mrta_rect_coverage/heuristics/local_search.py",
+    "src/mrta_rect_coverage/heuristics/neighborhood.py",
+    "src/mrta_rect_coverage/heuristics/population_alns.py",
+    "src/mrta_rect_coverage/heuristics/priced_local_search.py",
+    "src/mrta_rect_coverage/heuristics/search_budget.py",
+    "src/mrta_rect_coverage/heuristics/structural_search.py",
+    "src/mrta_rect_coverage/llm/__init__.py",
+    "src/mrta_rect_coverage/llm/advisor_interface.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/__init__.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/candidate_execution.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/candidate_security.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/eligibility_policy.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/langchain_provider.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/persistent_candidate_execution.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/protocols.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/provider_interface.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/schemas.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/utils.py",
+    "src/mrta_rect_coverage/llm/runtime/__init__.py",
+    "src/mrta_rect_coverage/llm/runtime/client_factory.py",
+    "src/mrta_rect_coverage/llm/runtime/config.py",
+    "src/mrta_rect_coverage/utils/__init__.py",
+    "src/mrta_rect_coverage/utils/geometry.py",
+}))
+
 
 def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -45,6 +95,26 @@ def save(path, data):
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def verify_source_hashes(source_files, recorded_hashes):
+    expected = set(source_files)
+    recorded = set(recorded_hashes)
+    if recorded != expected:
+        missing = sorted(expected - recorded)
+        added = sorted(recorded - expected)
+        raise RuntimeError(
+            "Source file set changed after --prepare "
+            f"(missing records: {missing}; unexpected records: {added}). "
+            "Use a new output_dir and run --prepare again."
+        )
+    for relative_path in sorted(expected):
+        path = ROOT / relative_path
+        if not path.is_file() or sha(path) != recorded_hashes[relative_path]:
+            raise RuntimeError(
+                f"Source drift after --prepare: {relative_path}. "
+                "Use a new output_dir and run --prepare again."
+            )
 
 
 def emit(**values):
@@ -154,32 +224,14 @@ class EvolutionV3:
         self._validate_racing_config()
         self.retry_failed = retry_failed
 
-        source_files = [
-            Path(__file__),
-            Path(__file__).with_name("racing.py"),
-            ROOT / "src/mrta_rect_coverage/heuristics/alns_solver.py",
-            ROOT / "src/mrta_rect_coverage/heuristics/population_alns.py",
-            ROOT / "src/mrta_rect_coverage/heuristics/priced_local_search.py",
-            ROOT / "src/mrta_rect_coverage/heuristics/structural_search.py",
-            ROOT / "src/mrta_rect_coverage/llm/operator_evolution/candidate_security.py",
-            ROOT / "src/mrta_rect_coverage/llm/operator_evolution/persistent_candidate_execution.py",
-        ]
         lock = self.out / "source_hashes.json"
         hashes = read(lock)
         if not resume:
-            for path in source_files:
-                hashes[str(path.relative_to(ROOT))] = sha(path)
+            hashes = {relative_path: sha(ROOT / relative_path)
+                      for relative_path in SOURCE_FILES}
             atomic_json(lock, hashes)
         else:
-            # Reject stale caching after ANY recorded algorithm source drift,
-            # including the controller and StructuralKernel modules.
-            for key, recorded_sha in hashes.items():
-                path = ROOT / key
-                if not path.is_file() or sha(path) != recorded_sha:
-                    raise RuntimeError(
-                        f"Source drift after --prepare: {key}. "
-                        "Use a new output_dir for changed algorithm code."
-                    )
+            verify_source_hashes(SOURCE_FILES, hashes)
 
         self._hash_lock = read(lock)
         # Include all evaluated algorithm source files in cache identity.
@@ -283,7 +335,7 @@ class EvolutionV3:
     def run_one(self, e, seed, pairs, *, reference_executor=False):
         """Population evaluation: full N*seconds_per_task search, setup excluded.
 
-        'pairs=None' is a separate B1 diagnostic; V2's 'manual' baseline uses
+        'pairs=None' is a separate B1 diagnostic; the manual baseline uses
         exactly ONE fixed manual pair under the same PopulationPairSolver.
         """
         t0 = perf_counter()
@@ -931,7 +983,7 @@ class EvolutionV3:
         return output
 
     def _finalize(self, rounds):
-        extra = self._compare_pairs()  # inherited V2 implementation; uses cached V3 evaluate
+        extra = self._compare_pairs()  # uses cached V3 evaluate results
         labels = ["manual", *[self.archive[x]["group"] for x in self.survivors()], *extra]
         selected = self.best_group(labels)
         singles = [self.archive[x]["group"] for x in self.survivors()]

@@ -41,7 +41,9 @@ def test_v3_mock_candidate_runs_behavior_racing_finalize_and_cache_resume(monkey
     monkeypatch.setattr(v3, "build_langchain_chat_model", lambda runtime: object())
     monkeypatch.setattr(v3, "LangChainOperatorEvolutionProvider", MockProvider)
 
-    with tempfile.TemporaryDirectory(prefix="v3_mock_", dir=ROOT / "tmp") as temp:
+    tmp_parent = ROOT / "tmp"
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="v3_mock_", dir=tmp_parent) as temp:
         temp_root = Path(temp)
         output = temp_root / "run"
         config = json.loads(
@@ -58,6 +60,11 @@ def test_v3_mock_candidate_runs_behavior_racing_finalize_and_cache_resume(monkey
         config_path.write_text(json.dumps(config), encoding="utf-8")
 
         controller = v3.EvolutionV3(config_path)
+        source_hashes = v3.read(output / "source_hashes.json")
+        assert tuple(source_hashes) == v3.SOURCE_FILES
+        assert controller._protocol_digest == v3.stable_hash({
+            "config": config, "source_hashes": source_hashes,
+        })
         controller.run()
 
         archive = v3.read(output / "archive.json")
