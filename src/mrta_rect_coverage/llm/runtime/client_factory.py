@@ -66,4 +66,13 @@ def build_langchain_chat_model(config: LLMRuntimeConfig) -> ChatOpenAI:
     if config.base_url:
         kwargs["base_url"] = config.base_url
 
+    if (
+        config.model == "DeepSeek-V4-Flash-0731"
+        and config.base_url.rstrip("/") == "https://llmapi.paratera.com/v1"
+        and not config.use_responses_api
+    ):
+        kwargs["extra_body"] = {
+        "thinking": {"type": "disabled"}
+    }
+
     return _ChatOpenAI(**kwargs)

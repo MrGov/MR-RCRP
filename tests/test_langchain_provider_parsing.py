@@ -230,3 +230,20 @@ def test_revise_uses_same_parsing() -> None:
 
     assert len(drafts) == 1
     assert drafts[0].name == "revised_op"
+
+
+def test_structural_scores_provider_complete_and_truncated():
+    code = ('def score_destroy_candidate(candidate, context):\n    return 1\n\n'
+            'def score_repair_option(option, branch_context, global_context):\n    return 1\n')
+    p = _make_provider('```python\n' + code + '```')
+    drafts = p.generate_operator_candidates('prompt', 1, 'structural_scores', 1)
+    assert len(drafts) == 1 and drafts[0].code == code.strip()
+    assert p.last_call_metadata['raw_response_candidate_count'] == 1
+    p = _make_provider('```python\n' + code)
+    assert p.generate_operator_candidates('prompt', 1, 'structural_scores', 1) == []
+    p = _make_provider('```python\ndef search_step(features, rng):\n    return []\n```')
+    assert p.generate_operator_candidates('prompt', 1, 'structural_scores', 1) == []
+    # A complete fence with one score function is a draft, not a valid policy.
+    # V3's interface check can give the model the missing-function error.
+    p = _make_provider('```python\ndef score_destroy_candidate(candidate, context):\n    return 1\n```')
+    assert len(p.generate_operator_candidates('prompt', 1, 'structural_scores', 1)) == 1

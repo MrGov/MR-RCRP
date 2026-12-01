@@ -18,6 +18,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _matches_entry(code, operator_type):
+    if not isinstance(code, str):
+        return False
+    if operator_type == "structural_scores":
+        # Parsing is separate from validation: one recognized function can be repaired.
+        return re.search(r"(?m)^[ \t]*def[ \t]+(?:score_destroy_candidate|score_repair_option)[ \t]*\(", code) is not None
+    return f"def {candidate_function_name(operator_type)}(" in code
+
+
 class LangChainOperatorEvolutionProvider(OperatorEvolutionProvider):
     """Provider that calls an OpenAI-compatible LLM via LangChain.
 
@@ -182,6 +191,7 @@ class LangChainOperatorEvolutionProvider(OperatorEvolutionProvider):
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
             "latency_ms": latency_ms,
+            "finish_reason": response_metadata.get("finish_reason", response_metadata.get("stop_reason")),
             # Pricing varies by provider/model; do not fabricate a dollar value.
             "estimated_cost_usd": None,
             "temperature_requested": self.temperature_requested,
@@ -252,9 +262,8 @@ class LangChainOperatorEvolutionProvider(OperatorEvolutionProvider):
             return 1
         if isinstance(parsed, list):
             return len(parsed)
-        func_name = candidate_function_name(operator_type)
         blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-        return sum(f"def {func_name}(" in block for block in blocks) or None
+        return sum(_matches_entry(block, operator_type) for block in blocks) or None
 
     def _save_raw(
         self, raw_text: str, operator_type: str, round_id: int, phase: str
@@ -307,6 +316,8 @@ class LangChainOperatorEvolutionProvider(OperatorEvolutionProvider):
         for idx, item in enumerate(parsed):
             if not isinstance(item, dict) or "code" not in item:
                 continue
+            if operator_type == "structural_scores" and not _matches_entry(item["code"], operator_type):
+                continue
             operator_id = f"{operator_type}_r{round_id:03d}_{idx:03d}"
             drafts.append(
                 GeneratedOperatorDraft(
@@ -335,11 +346,10 @@ class LangChainOperatorEvolutionProvider(OperatorEvolutionProvider):
         if not blocks:
             return []
 
-        func_name = candidate_function_name(operator_type)
         drafts: List[GeneratedOperatorDraft] = []
         for idx, code in enumerate(blocks):
             code = code.strip()
-            if f"def {func_name}(" not in code:
+            if not _matches_entry(code, operator_type):
                 continue
             operator_id = f"{operator_type}_r{round_id:03d}_{idx:03d}"
             drafts.append(

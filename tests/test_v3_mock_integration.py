@@ -8,13 +8,7 @@ from mrta_rect_coverage.llm.runtime.config import LLMRuntimeConfig
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MOCK_CODE = '''def search_step(features, rng):
-    if features["phase"] == "destroy":
-        return [features["routes"][0][0]]
-    option = features["branches"][0]["options"][0]
-    return [{"branch": 0, "task": option["task"],
-             "robot": option["robot"], "position": option["position"]}]
-'''
+MOCK_CODE = 'def score_destroy_candidate(candidate, context):\n    """Test: prefer singletons; ties use enumeration order."""\n    return -candidate["size"]\n\ndef score_repair_option(option, branch_context, global_context):\n    """Test: prefer the smallest exact destination cost."""\n    return -option["cost"]\n'
 
 
 class MockProvider:

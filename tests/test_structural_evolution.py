@@ -69,19 +69,20 @@ def test_v3_source_manifest_is_sorted_complete_and_local():
     assert all(not path.startswith(("archive/", "tests/")) for path in SOURCE_FILES)
 
 
-def test_v3_de_novo_prompt_matches_the_frozen_v2_prompt():
-    import hashlib
+def test_v3_score_prompt_contract():
     from mrta_rect_coverage.experiments.structural_evolution_v3 import EvolutionV3
-
     controller = object.__new__(EvolutionV3)
-    controller.cfg = {"population_size": 10, "population_acceptance": "all"}
+    controller.cfg = dict(population_size=10, population_acceptance="all",
+                          seconds_per_task=1, beam_width=3, price_cap=80000)
     controller.archive = {}
     controller.groups = {}
-    prompt = controller.build_prompt("preview_r1_c1", 1, "de_novo", [])
-
-    assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "bc3cc960d69d63b9c01f5717ee21819955943d39169247c86da6db86dca03f4f"
-    )
+    prompt = controller.build_prompt("preview", 1, "de_novo", [])
+    assert "def score_destroy_candidate(candidate, context):" in prompt
+    assert "def score_repair_option(option, branch_context, global_context):" in prompt
+    assert "def search_step(" not in prompt
+    assert "HIGHER score" in prompt
+    assert "HUMAN REFERENCE:" not in prompt
+    assert len(prompt) < 5000
 
 def solver(iterations=5):
     return PairPortfolioSolver(load_instance(ROOT/'data/R2_T10_0.txt'),
@@ -245,3 +246,144 @@ def test_destroy_policy_delay_is_not_double_counted_as_reconstruction():
     row=k._active_record
     assert row['phase_costs']['strategy_execution']>=.025
     assert row['phase_costs']['reconstruction']<.01
+
+
+SCORE_MOCK = '''def score_destroy_candidate(candidate, context):
+    """Test: prefer singletons; ties use enumeration order."""
+    return -candidate["size"]
+
+def score_repair_option(option, branch_context, global_context):
+    """Test: prefer the smallest exact destination cost."""
+    return -option["cost"]
+'''
+
+def test_score_policy_static_contract():
+    from mrta_rect_coverage.llm.operator_evolution.structural_policy import (
+        validate_score_source, assemble_score_source,
+    )
+    validate_score_source(SCORE_MOCK)
+    with pytest.raises(ValueError):
+        validate_score_source(SCORE_MOCK + '\ndef search_step(features, rng):\n    return []\n')
+    with pytest.raises(ValueError):
+        validate_score_source(SCORE_MOCK.replace('option, branch_context, global_context', 'option'))
+    with pytest.raises(ValueError):
+        validate_score_source('import os\n' + SCORE_MOCK)
+    with pytest.raises(ValueError):
+        validate_score_source('x = 0\n' + SCORE_MOCK)
+    with pytest.raises(ValueError):
+        validate_score_source(SCORE_MOCK.replace('return -candidate["size"]', 'global x\n    return 0'))
+    with pytest.raises(ValueError):
+        validate_score_source(SCORE_MOCK.replace('return -candidate["size"]', 'return open("x")'))
+    assert 'def search_step(features, rng):' in assemble_score_source(SCORE_MOCK)
+
+def test_score_policy_exact_kernel_and_actions(tmp_path):
+    from mrta_rect_coverage.llm.operator_evolution.structural_policy import (
+        validate_score_source, assemble_score_source,
+    )
+    validate_score_source(SCORE_MOCK)
+    path = tmp_path / 'score_candidate.py'
+    path.write_text(assemble_score_source(SCORE_MOCK), encoding='utf-8')
+    s = solver()
+    initial = s.solution_evaluator.evaluate(s.initial_solution)
+    with StructuralExecutor(path) as policy:
+        kernel = StructuralKernel(s, policy, record_features=True)
+        partial, removed = kernel.destroy(s.initial_solution, initial, 4)
+        assert len(removed) == len(set(removed)) == 4
+        result = kernel.repair(partial, removed, s.solution_evaluator.evaluate_partial(partial))
+        assert s._is_valid_full_solution(result)
+        assert all(abs(s.route_dp.evaluate_route(r).total_cost - c) < 1e-8
+                   for r, c in zip(result.routes, kernel.records[-1]['costs']))
+        assert kernel.records[-1]['max_live_branches'] <= kernel.width
+        assert all(sample['status'] == 'success' for sample in policy.samples)
+
+def test_score_policy_overlap_and_invalid_scores():
+    from mrta_rect_coverage.llm.operator_evolution.structural_policy import _destroy_actions
+    info = lambda robot, position: dict(robot=robot, position=position, released=2.0,
+        processing=1.0, min_processing=1.0, incoming=1.0, entry=(0, 0), exit=(1, 1))
+    features = {'phase': 'destroy', 'routes': [[1, 2, 3], [4]], 'costs': [10.0, 4.0],
+        'remove_count': 3, 'remove_limit': 4,
+        'tasks': {'1': info(0, 0), '2': info(0, 1), '3': info(0, 2), '4': info(1, 0)},
+        'windows': [{'robot': 0, 'tasks': [1, 2], 'released': 7.0, 'costs': [3.0, 4.0]},
+                    {'robot': 0, 'tasks': [2, 3], 'released': 6.0, 'costs': [4.0, 4.0]}]}
+    chosen = _destroy_actions(features, lambda c, ctx: c['released'])
+    assert chosen == [1, 2, 3]
+    for value in (float('nan'), float('inf'), True, '1', None):
+        with pytest.raises(ValueError):
+            _destroy_actions(features, lambda c, ctx: value)
+
+def test_score_policy_repair_branches_and_regret():
+    from copy import deepcopy
+    from mrta_rect_coverage.llm.operator_evolution.structural_policy import _repair_actions
+    def option(robot, position, cost, makespan, total):
+        return dict(task=5, robot=robot, position=position, cost=cost,
+                    makespan=makespan, total=total, bottleneck=0)
+    branch = dict(routes=[[1], [2]], costs=[10.0, 8.0], remaining=[5],
+                  options=[option(0, 0, 12.0, 12.0, 20.0),
+                           option(1, 0, 11.0, 11.0, 21.0)])
+    features = dict(phase='repair', branches=[branch, deepcopy(branch)], depth=0,
+                    width=2, prices_remaining=100)
+    original = deepcopy(features)
+    def score(o, b, g):
+        assert o['regret_makespan'] == 1.0
+        assert o['regret_total'] == -1.0
+        assert o['best_makespan'] == 11.0
+        assert o['route_length'] == 1
+        value = 100 * b['branch'] - o['makespan']
+        o['task'] = 999  # Only the disposable input is mutated, not the action.
+        return value
+    actions = _repair_actions(features, score)
+    assert features == original
+    assert actions == [dict(branch=1, task=5, robot=1, position=0),
+                       dict(branch=1, task=5, robot=0, position=0)]
+    assert validate_actions(actions, features) == actions
+    with pytest.raises(ValueError):
+        _repair_actions(features, lambda o, b, g: float('inf'))
+
+def test_score_policy_candidate_retry_paths(tmp_path, monkeypatch):
+    from mrta_rect_coverage.experiments import structural_evolution_v3 as v3
+    from mrta_rect_coverage.llm.operator_evolution.structural_policy import assemble_score_source
+    monkeypatch.setattr(v3, 'ROOT', tmp_path)
+    controller = object.__new__(v3.EvolutionV3)
+    controller.cfg = dict(allow_engineering_repair=True, max_requests=2)
+    controller.archive, controller.ledger = {}, []
+    controller.out = tmp_path
+    controller.persist = lambda: None
+    policy = tmp_path / 'policy.py'
+    executable = tmp_path / 'candidate.py'
+    def request(name, round_id, operation, parents, repair_error=None):
+        n = len(controller.ledger) + 1
+        controller.ledger.append(dict(candidate=name, status='parse_failure' if n == 1 else 'success'))
+        if n == 1:
+            assert repair_error is None
+            return None
+        assert n == 2 and 'unparseable' in repair_error
+        policy.write_text(SCORE_MOCK, encoding='utf-8')
+        executable.write_text(assemble_score_source(SCORE_MOCK), encoding='utf-8')
+        rec = dict(id=name, request=n, policy_source=policy.name, policy_hash=v3.sha(policy),
+                   source=executable.name, hash=v3.sha(executable), valid=False)
+        controller.archive[name] = rec
+        return rec
+    probes = []
+    def behavior(name):
+        probes.append(name)
+        if len(probes) == 1:
+            return dict(valid=False, error='RuntimeError: timeout: Candidate host import timed out')
+        return dict(valid=True, fingerprint='distinct')
+    controller.request = request
+    controller.behavior = behavior
+    record = controller.candidate('r1_c1', 1, 'de_novo', [])
+    assert record['evaluation_status'] == 'behavior_valid'
+    assert len(controller.ledger) == len(probes) == 2
+    assert controller.candidate('r1_c1', 1, 'de_novo', []) is record
+    assert len(controller.ledger) == 2
+
+def test_score_policy_never_replays_uncertain_provider_call(tmp_path):
+    from mrta_rect_coverage.experiments import structural_evolution_v3 as v3
+    controller = object.__new__(v3.EvolutionV3)
+    controller.cfg = dict(allow_engineering_repair=True, max_requests=8)
+    controller.archive = {}
+    controller.ledger = [dict(candidate='r1_c1', status='started')]
+    def unexpected_request(*args, **kwargs):
+        pytest.fail('An uncertain prior request must never be replayed automatically')
+    controller.request = unexpected_request
+    assert controller.candidate('r1_c1', 1, 'de_novo', []) is None

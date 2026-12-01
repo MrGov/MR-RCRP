@@ -1,6 +1,6 @@
 {
   "evaluation_engine": "population_racing_v3",
-   "output_dir": "outputs/structural_population/evolution_population_v3_prompt_v2_001",
+  "output_dir": "outputs/structural_population/evolution_population_v3_scores_evolution_002",
   "development": [
     "development/HV-GEOM/R2_T20_0"
   ],
@@ -19,9 +19,9 @@
   "diversity_weight": 0.15,
   "quality_gap": 0.12,
   "control_manual_pair_index": 1,
-  "rounds": 1,
+  "rounds": 2,
   "children_per_round": 4,
-  "max_requests": 8,
+  "max_requests": 16,
   "max_output_tokens": 9000,
   "population_capacity": 10,
   "population_quality_floor": 0.05,

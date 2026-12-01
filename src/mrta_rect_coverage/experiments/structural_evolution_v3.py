@@ -5,6 +5,7 @@ No LLM is called by --prepare / --preview / --smoke / --race-selftest / --report
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 import hashlib
@@ -23,7 +24,7 @@ from ..heuristics.structural_search import (
     MANUAL_PAIRS, PairPortfolioSolver, StructuralExecutor, StructuralKernel,
     reference_step,
 )
-from ..llm.operator_evolution.candidate_security import validate_candidate_source
+from ..llm.operator_evolution.structural_policy import assemble_score_source, validate_score_source
 from ..llm.operator_evolution.langchain_provider import LangChainOperatorEvolutionProvider
 from ..llm.runtime.config import load_from_env
 from ..llm.runtime.client_factory import build_langchain_chat_model
@@ -75,6 +76,7 @@ SOURCE_FILES = tuple(sorted({
     "src/mrta_rect_coverage/llm/operator_evolution/protocols.py",
     "src/mrta_rect_coverage/llm/operator_evolution/provider_interface.py",
     "src/mrta_rect_coverage/llm/operator_evolution/schemas.py",
+    "src/mrta_rect_coverage/llm/operator_evolution/structural_policy.py",
     "src/mrta_rect_coverage/llm/operator_evolution/utils.py",
     "src/mrta_rect_coverage/llm/runtime/__init__.py",
     "src/mrta_rect_coverage/llm/runtime/client_factory.py",
@@ -136,34 +138,6 @@ def instance(entry):
     return load_instance(path)
 
 
-CONTRACT = '''Implement one pure Python def search_step(features, rng). Return ONE JSON object
-{"name":"...", "description":"falsifiable structural hypothesis", "code":"complete Python source"}.
-Allowed import: math only. No IO, reflection, object attribute mutation, solver access or instance-ID memorization.
-The same program implements two phases. All input data are copies. You may define helper functions.
-DESTROY: features={phase:"destroy",routes:[[int task IDs]],costs:[exact route costs],remove_count:int,
-remove_limit:int,tasks:{STRING task ID:{robot,position,released,processing,min_processing,entry:[x,y],exit:[x,y],state,incoming}},
-windows:[{robot,tasks:[2 or 3 contiguous IDs],released,costs:[exact after JOINT removal],makespan}]}.
-Return a nonempty list of unique known task IDs, at most remove_limit. You choose actual removal size and set,
-can remove contiguous chains or scattered cross-robot tasks to allow joint reassignment and visit-order rebuilding.
-released is exact optimal-state route-cost saving, not additive across tasks. windows are exact joint removal outcomes.
-State IDs and task IDs are identifiers, not numeric features. incoming is actual depot/preceding-state transition cost.
-REPAIR: features={phase:"repair",depth:int,width:3,prices_remaining:int,
-branches:[{routes:[[IDs]],costs:[exact costs],remaining:[IDs],options:[{task,robot,position,cost,makespan,total,bottleneck}]}]}.
-ALL insertions of remaining tasks into every slot/robot are priced exactly on THAT branch's actual routes.
-Return 1..width dictionaries with EXACTLY {branch:int,task:int,robot:int,position:int}, each referencing an offered option.
-The host applies each chosen insertion to its parent branch, deduplicates resulting routes, then presents new exact
-options. You control which task is inserted next, where, and which competing reconstruction branches survive.
-You may retain branches for different tasks, assignments, orders or bottleneck transitions; no fixed depth-two rule.
-Every remaining task must eventually be inserted. The host returns lowest final makespan/total branch, then applies
-the common one-pass priced LS and SA. No local-improvement requirement. Candidate decisions must finish within 150ms;
-host price cap 80000, beam width 3. Budget completion uses deterministic greedy, counted and recorded. Avoid wide
-branching on every depth: final timed solve matters, including feature, subprocess and pricing overhead.
-No mandatory greedy incumbent or forced random fallback masks your algorithm. Invalid candidates are rejected.
-Destroy/repair phases can also be deployed separately with manual phases or another generated source.
-Return executable structural behavior, not a description or only a few changed coefficients.
-Research hypothesis (not established): entry/exit chains, joint removal prices and bottleneck migration can guide
-effective structural moves and complementary portfolios. Do not claim novelty for multiple operators or coevolution.
-'''
 
 
 class UniformPopulationPairSolver(PopulationPairSolver):
@@ -485,600 +459,130 @@ class EvolutionV3:
         return []
 
     def build_prompt(self, name, round_id, mode, parents, repair_error=None):
-        """Build a strict, executable prompt for one structural candidate."""
-
-        if mode not in self.MODES:
+        """Ask for two small scoring functions, not a complete search program."""
+        modes = {
+            "de_novo": "Invent an independent structural scoring strategy.",
+            "human_guided": "Use the human reference as inspiration, not as code to copy.",
+            "elite_improvement": "Improve the successful parent's decisions using Development feedback.",
+            "complementary": "Design scores that address weaknesses of the existing strategies.",
+        }
+        if mode not in modes:
             raise ValueError(f"unknown generation mode: {mode}")
-
-        # ---------------------------------------------------------
-         # 1. Core interface contract
-        # ---------------------------------------------------------
-        contract = """You are designing a structural Destroy-Repair strategy for the Multi-Robot Rectangular Coverage Routing Problem (MR-RCRP). Your task is to implement exactly one Python function:
-
-            def search_step(features, rng):
-
-        This function is called by the host in TWO different phases:
-        DESTROY and REPAIR.
-
-        The same function must correctly handle BOTH phases.
-
-        ============================================================
-        A. SOURCE CODE REQUIREMENTS
-        ============================================================
-
-        1. Implement exactly one top-level function named search_step.
-        2. Its signature must be exactly:
-            def search_step(features, rng):
-        3. You may define helper functions.
-        4. Only the standard Python math module may be imported.
-        5. Do not use IO, filesystem, network, subprocess, reflection,
-        dynamic imports, solver access, or global mutable state.
-        6. Do not mutate the supplied features dictionary or its contents.
-        7. Do not memorize instance IDs or hardcode task IDs.
-        8. The function must be deterministic given features and rng.
-        9. Keep the implementation efficient. Each policy decision
-        has a strict execution timeout of 150 milliseconds.
-
-        ============================================================
-        B. DESTROY PHASE: INPUT SCHEMA
-        ============================================================
-
-        When features["phase"] == "destroy", features has this structure:
-
-        {
-            "phase": "destroy",
-
-            "routes": [
-                [10, 18, 4, 16],
-                [5, 8, 20, 1]
-            ],
-
-            "costs": [2200.0, 1800.0],
-
-            "remove_count": 4,
-            "remove_limit": 8,
-
-            "tasks": {
-                "10": {
-                    "robot": 0,
-                    "position": 0,
-                    "released": 104.0,
-                    "processing": 95.0,
-                    "min_processing": 95.0,
-                    "entry": [164.5, 69.5],
-                    "exit": [169.5, 69.5],
-                    "state": 74,
-                    "incoming": 112.0
-                },
-                "18": {
-                    "robot": 0,
-                    "position": 1,
-                    "released": 107.0,
-                    "processing": 113.0,
-                    "min_processing": 113.0,
-                    "entry": [267.0, 103.0],
-                    "exit": [273.0, 103.0],
-                    "state": 138,
-                    "incoming": 403.0
-                }
-            },
-
-            "windows": [
-                {
-                    "robot": 0,
-                    "tasks": [10, 18],
-                    "released": 250.0,
-                    "costs": [1950.0, 1800.0],
-                    "makespan": 1950.0
-                }
-            ]
-        }
-
-        IMPORTANT DATA TYPE RULES:
-
-        - routes is list[list[int]].
-        - costs is list[float].
-        - tasks is dict[str, dict].
-        - Task IDs in routes and windows are integers.
-        - Keys in tasks are STRING task IDs.
-        - Access task information using:
-            features["tasks"][str(task_id)]
-        - Each task record is a dictionary, NOT a list.
-        - routes contains integer task IDs, NOT dictionaries.
-        - There is NO nested features["tasks"]["tasks"] structure.
-
-        Task attributes:
-
-        - robot: robot index.
-        - position: current position in that robot's route.
-        - released: exact route-cost saving when this task is removed alone.
-        - processing: processing time of its currently selected state.
-        - min_processing: minimum processing time among its available states.
-        - entry / exit: selected state's entry and exit coordinates.
-        - state: selected state ID.
-        - incoming: actual incoming transition cost.
-
-        Window attributes:
-
-        - robot: robot index.
-        - tasks: 2 or 3 consecutive task IDs.
-        - released: exact cost saving after jointly removing the entire window.
-        - costs: resulting route costs after joint removal.
-        - makespan: maximum resulting robot cost.
-
-        Do NOT assume individual released values are additive.
-        Use windows when evaluating joint removal effects.
-
-        ============================================================
-        C. DESTROY PHASE: OUTPUT CONTRACT
-        ============================================================
-
-        When phase == "destroy", return:
-
-            list[int]
-
-        Example:
-
-            [10, 18, 4]
-
-        Requirements:
-
-        1. Return a nonempty Python list.
-        2. Every element must be an actual Python int, not a string.
-        3. Every task ID must exist in the current routes.
-        4. No duplicate task IDs.
-        5. Number of removed tasks must not exceed remove_limit.
-        6. Treat remove_count as the target removal intensity.
-        Normally select a number close to remove_count.
-        7. You may remove contiguous chains or scattered tasks
-        across different robots.
-        8. Choose tasks based on structural improvement potential,
-        not simply their numerical task IDs.
-
-        Do NOT return a dictionary describing the removal.
-        Do NOT return a string or source code.
-        Do NOT return the outer LLM response object.
-
-        ============================================================
-        D. REPAIR PHASE: INPUT SCHEMA
-        ============================================================
-
-        When features["phase"] == "repair", features has this structure:
-
-        {
-            "phase": "repair",
-            "depth": 0,
-            "width": 3,
-            "prices_remaining": 80000,
-
-            "branches": [
-                {
-                    "routes": [
-                        [19, 14, 16, 15],
-                        [5, 8, 20, 1]
-                    ],
-
-                    "costs": [1934.0, 1800.0],
-
-                    "remaining": [10, 18, 4],
-
-                    "options": [
-                        {
-                            "task": 10,
-                            "robot": 0,
-                            "position": 2,
-                            "cost": 2024.0,
-                            "makespan": 2024.0,
-                            "total": 3824.0,
-                            "bottleneck": 0
-                        },
-                        {
-                            "task": 10,
-                            "robot": 1,
-                            "position": 1,
-                            "cost": 2100.0,
-                            "makespan": 2100.0,
-                            "total": 4034.0,
-                            "bottleneck": 1
-                        }
-                    ]
-                }
-            ]
-        }
-
-        IMPORTANT DATA TYPE RULES:
-
-        - branches is a list of branch dictionaries.
-        - routes is list[list[int]].
-        - costs is list[float].
-        - remaining is list[int].
-        - options is a list of insertion-option dictionaries.
-        - task, robot, position and bottleneck are integers.
-        - cost, makespan and total are numerical values.
-
-        Each option describes an EXACTLY PRICED insertion:
-
-        - task: task to insert.
-        - robot: destination robot index.
-        - position: insertion position in the route.
-        - cost: resulting exact cost of that robot's route.
-        - makespan: resulting maximum robot cost.
-        - total: resulting sum of robot costs.
-        - bottleneck: robot index with the maximum resulting cost.
-
-        The host has already calculated ALL insertion options
-        for every remaining task, every robot and every insertion slot.
-
-        You MUST use these exact supplied options.
-
-        Do NOT calculate insertion costs yourself.
-        Do NOT invent insertion positions.
-        Do NOT invent task IDs or robot assignments.
-
-        ============================================================
-        E. REPAIR PHASE: OUTPUT CONTRACT
-        ============================================================
-
-        When phase == "repair", return:
-
-            list[dict]
-
-        Each dictionary must contain EXACTLY these four keys:
-
-            {
-                "branch": int,
-                "task": int,
-                "robot": int,
-                "position": int
-            }
-
-        Example:
-
-            [
-                {
-                    "branch": 0,
-                    "task": 10,
-                    "robot": 0,
-                    "position": 2
-                },
-                {
-                    "branch": 0,
-                    "task": 10,
-                    "robot": 1,
-                    "position": 1
-                }
-            ]
-
-        Requirements:
-
-        1. Return between 1 and features["width"] actions.
-        2. branch is the zero-based index into features["branches"].
-        3. task must belong to that branch's remaining tasks.
-        4. robot and position must match an offered option.
-        5. Each action must reference an option in:
-            features["branches"][branch]["options"]
-        6. All four values must be actual Python integers.
-        7. Do not include additional dictionary keys.
-        8. Do not return duplicate actions.
-
-        IMPORTANT:
-
-        An action creates one reconstruction alternative.
-
-        Multiple actions may refer to the same parent branch,
-        provided they represent different offered insertions.
-
-        The host applies each action independently to its parent branch,
-        deduplicates resulting routes, and retains at most width branches.
-
-        At the next depth, you receive new exact insertion options
-        for the resulting branches.
-
-        Your decisions control:
-
-        - Which remaining task is inserted next.
-        - Which robot receives that task.
-        - Where the task is inserted.
-        - Which competing reconstruction branches survive.
-
-        Do not assume a fixed insertion order or a fixed depth-two search.
-
-        The host completes any remaining tasks, selects the final
-        reconstructed solution by makespan and total route cost,
-        then applies priced local search and population survivor selection.
-
-        ============================================================
-        F. OPTIMIZATION OBJECTIVE
-        ============================================================
-
-        The ultimate objective is to minimize the final end-to-end
-        timed makespan of the complete Population-ALNS search.
-
-        Do not optimize only the immediate removal saving or
-        one-step insertion cost.
-
-        Consider:
-
-        - Critical robot load and bottleneck migration.
-        - Joint removal effects.
-        - Entry and exit transition costs.
-        - Route reconstruction opportunities.
-        - Task assignment across robots.
-        - Insertion order and alternative reconstruction branches.
-        - Diversity of structurally different reconstruction outcomes.
-
-        Use makespan as the primary objective and total route cost
-        as a secondary criterion.
-
-        Avoid excessive branching when it provides little structural
-        diversity or improvement potential.
-
-        The host enforces beam width, exact-pricing limits and
-        execution-time limits.
-
-        Do not implement your own solver, DP evaluator or local search.
-
-        ============================================================
-        G. FINAL IMPLEMENTATION CHECKLIST
-        ============================================================
-
-        Before returning your source code, verify internally:
-
-        1. Both destroy and repair phases are implemented.
-        2. The function signature is exactly search_step(features, rng).
-        3. Destroy returns list[int].
-        4. Repair returns list[dict] with exactly four required keys.
-        5. All referenced tasks, branches and options are valid.
-        6. No undefined variables or missing imports exist.
-        7. All dictionary keys match the supplied feature schema.
-        8. No solver internals or external resources are accessed.
-
-        The host performs independent syntax, security, action and
-        behavior validation. Invalid candidates will be rejected.
-
-        Research hypothesis:
-        State-chain features, exact joint removal prices and
-        bottleneck-aware reconstruction may improve structural search.
-        This is a hypothesis to be tested, not an established result.
-        """
-
-        # ---------------------------------------------------------
-        # 2. Actual evaluation environment
-        # ---------------------------------------------------------
-        evaluation_note = (
-                "\n============================================================\n"
-                "ACTUAL EVALUATION ENVIRONMENT\n"
-                "============================================================\n"
-                f"Solver: generational PopulationPairSolver\n"
-                f"Population size: {int(self.cfg['population_size'])}\n"
-                f"Population acceptance: "
-                f"{self.cfg.get('population_acceptance', 'all')}\n"
-                f"Search budget: n_tasks * "
-                f"{float(self.cfg['seconds_per_task'])} seconds\n"
-                f"Beam width: {int(self.cfg['beam_width'])}\n"
-                f"Exact-pricing cap: {int(self.cfg['price_cap'])}\n"
-                "Setup time is recorded separately from search time.\n"
-                "The candidate is deployed as the ONLY fixed Destroy/Repair "
-                "pair during its own candidate evaluation.\n"
-                "Do not design around roulette selection among multiple "
-                "candidate pairs.\n"
-                "The host performs priced local search and generational "
-                "population survivor selection.\n"
-                "There is no online LLM call during the lower-level solve.\n"
-                "Optimize final timed makespan, including policy execution "
-                "and reconstruction overhead.\n"
-            )
-
-         # ---------------------------------------------------------
-        # 3. Generation mode
-        # ---------------------------------------------------------
-        mode_notes = {
-                "de_novo": (
-                    "MODE: DE NOVO\n"
-                    "Invent an independent structural strategy.\n"
-                    "Do not rely on inherited source code or reference behavior.\n"
-                    "Explore a distinct destroy mechanism and a distinct "
-                    "repair mechanism.\n"
-                ),
-
-                "human_guided": (
-                    "MODE: HUMAN GUIDED\n"
-                    "The supplied reference is technical inspiration only.\n"
-                    "Do NOT copy its source code or reproduce its strategy "
-                    "with renamed variables.\n"
-                    "Develop a structurally different decision mechanism "
-                    "in both Destroy and Repair.\n"
-                    "Use the measured reference behavior to identify "
-                    "opportunities for improvement.\n"
-                ),
-
-                "elite_improvement": (
-                    "MODE: ELITE IMPROVEMENT\n"
-                    "Improve the supplied successful LLM parent.\n"
-                    "Use the actual Development feedback below to identify "
-                    "specific weaknesses.\n"
-                    "Preserve correct interface behavior while improving "
-                    "the structural decision mechanism.\n"
-                    "Do not merely change scalar weights or variable names.\n"
-                ),
-
-                "complementary": (
-                    "MODE: COMPLEMENTARY\n"
-                    "Independently design a strategy complementary to "
-                    "the current strongest LLM candidates.\n"
-                    "Use Development feedback to identify weaknesses "
-                    "not adequately addressed by existing candidates.\n"
-                    "Do not simply reproduce the current best strategy.\n"
-                    "The result must be a complete standalone Destroy/Repair "
-                    "implementation.\n"
-                ),
-            }
-
-        prompt_parts = [contract,evaluation_note,mode_notes[mode]]
-
-        # ---------------------------------------------------------
-        # 4. Parent source code
-        # ---------------------------------------------------------
+        contract = '''Design a Destroy-Repair scoring policy for multi-robot rectangular coverage routing.
+    Write exactly TWO top-level Python functions (no search_step):
+        def score_destroy_candidate(candidate, context):
+        def score_repair_option(option, branch_context, global_context):
+    Each returns ONE finite int or float. HIGHER score means HIGHER selection priority.
+    Use only the fields listed below. No mutation, global state, IO, reflection, solver access,
+    annotations, decorators or extra top-level definitions. Optional import math only.
+    Use simple bounded arithmetic and conditionals. No task/robot IDs hardcoded.
+
+    DESTROY: the host evaluates each singleton and each offered 2-3 task window that fits the target.
+    Candidate dict fields:
+      kind: "single" or "window"; tasks: tuple of integer task IDs; size: int
+      robot, position: integer robot index and starting route position
+      released: exact route cost saved by removing this whole candidate (float, NOT an index)
+      makespan, total: exact max and sum of route costs AFTER this candidate is removed
+      processing, min_processing: sums of original selected-state and minimum processing times
+      incoming: incoming transition cost of the first task
+      entry, exit: (x,y) coordinates of the first entry and last exit
+    Context dict: costs (tuple of original robot costs), makespan, total,
+      remove_count (target number of tasks), remove_limit (hard upper bound).
+    Example access: context["costs"][candidate["robot"]] is the original robot cost.
+    The host greedily takes highest-score nonoverlapping candidates fitting the remaining target.
+    Do not treat joint removal savings as sums of individual savings.
+
+    REPAIR: the host evaluates each EXACT offered insertion across all active branches.
+    Option dict fields: task, robot, position, bottleneck (all integer IDs/indices);
+      cost, makespan, total (exact resulting destination cost, max cost, sum of costs);
+      delta_cost, delta_makespan (result minus current branch values);
+      best_makespan, best_total (best option for this task in this branch, lexicographic);
+      regret_makespan, regret_total (second-best minus best; total difference can be negative);
+      route_length (destination route length before insertion).
+    If only one option exists for a task, both regrets are zero.
+    Branch context: costs (tuple), makespan, total, remaining_count, branch (integer index).
+    Global context: depth, width, prices_remaining, branch_count (all integers).
+    The host chooses at most width highest-scoring actions globally, breaks score ties by lower
+    makespan then total, and constructs the four-field action dictionaries itself.
+    No task insertion or beam management in your function.
+
+    Goal: minimize final makespan of the timed Population-ALNS solve, not just immediate cost.
+    Consider load balance, exact joint removal effects, bottleneck migration, insertion regret,
+    and reconstruction alternatives. Do not write DP, another solver or local search.
+    There is a 150 ms execution limit for the entire batch of score calls in each policy decision.
+    Return one complete Markdown Python code block containing both functions and nothing else.
+    Use a short docstring per function explaining its decision hypothesis. No prose or placeholders.
+    '''
+        parts = [contract]
+        old = self.archive.get(name) if repair_error else None
+        if old is not None:
+            parts.append("ENGINEERING REPAIR: correct the reported error. Preserve valid strategy logic.\n"
+                         f"ERROR: {repair_error}")
+            path = ROOT / old["policy_source"]
+            if sha(path) != old["policy_hash"]:
+                raise RuntimeError("policy source drift")
+            parts.append("FAILED POLICY SOURCE:\n" + path.read_text(encoding="utf-8"))
+            return "\n\n".join(parts)
+
+        parts.append(
+            f"EVALUATION: Population-ALNS P={self.cfg['population_size']}, "
+            f"acceptance={self.cfg.get('population_acceptance', 'all')}, "
+            f"search budget=n_tasks*{self.cfg['seconds_per_task']} seconds, "
+            f"beam width={self.cfg['beam_width']}, price cap={self.cfg['price_cap']}. "
+            "Your pair is evaluated alone; host performs priced local search and population selection."
+        )
+        parts.append(f"MODE: {mode}\n{modes[mode]}")
         for parent in parents:
             record = self.archive[parent]
-            source = (ROOT / record["source"]).read_text(encoding="utf-8")
-
-            prompt_parts.append(
-                    f"\n============================================================\n"
-                    f"GUIDANCE SOURCE: {parent}\n"
-                    f"ORIGIN: {record['origin']}\n"
-                    f"============================================================\n"
-                    f"{source}\n")
-
-        # ---------------------------------------------------------
-        # 5. Development feedback for evolutionary modes
-        # ---------------------------------------------------------
-        if mode in {"elite_improvement", "complementary"}:
-            summary = []
-
-            for parent_id in self.survivors()[:5]:
-                record = self.archive[parent_id]
-                group = self.groups[record["group"]]
-                summary.append({
-                        "id": parent_id,
-                        "description": record.get("description"),
-                        "score": group["score"],
-                        "relative_by_instance": group["relative_by_instance"],
-                    })
-
-                prompt_parts.append(
-                    "\n============================================================\n"
-                    "DEVELOPMENT FEEDBACK (NO RESERVED DATA)\n"
-                    "============================================================\n"
-                    + json.dumps(
-                        summary,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                )
-
-        # ---------------------------------------------------------
-        # 6. Measured reference behavior for human-guided generation
-        # ---------------------------------------------------------
-        if mode == "human_guided":
-            behavior_path = self.out / "behavior" / "reference.json"
-
-            if behavior_path.is_file():
-                trace = read(behavior_path)
-
-                if trace.get("valid") and trace.get("rows"):
-                    measured = [
-                            {
-                                key: row.get(key)
-                                for key in (
-                                    "instance_id",
-                                    "before",
-                                    "after",
-                                    "remove",
-                                )
-                            }
-                            for row in trace["rows"][:2]
-                        ]
-
-                    prompt_parts.append(
-                            "\n============================================================\n"
-                            "MEASURED REFERENCE SUMMARY\n"
-                            "============================================================\n"
-                            + json.dumps(
-                                measured,
-                                ensure_ascii=False,
-                                separators=(",", ":"),
-                            )
-                            + "\n"
-                        )
-
-        # ---------------------------------------------------------
-        # 7. Engineering repair feedback
-        # ---------------------------------------------------------
-        if repair_error:
-            old = self.archive[name]
-            failed_source = (
-                    ROOT / old["source"]
-                ).read_text(encoding="utf-8")
-
-            prompt_parts.append(
-                    "\n============================================================\n"
-                    "ENGINEERING REPAIR REQUIRED\n"
-                    "============================================================\n"
-                    "The previous candidate failed validation or execution.\n"
-                    "Fix the actual error below.\n"
-                    "Do not repeat the same implementation unchanged.\n"
-                    "Recheck the input schema, variable definitions and "
-                    "both phase return contracts.\n\n"
-                    f"ACTUAL ERROR:\n{repair_error}\n\n"
-                    f"FAILED SOURCE CODE:\n{failed_source}\n"
-                )
-
-        # ---------------------------------------------------------
-        # 8. Mandatory final response format
-        # ---------------------------------------------------------
-        prompt_parts.append(
-                """
-        ============================================================
-        MANDATORY FINAL RESPONSE FORMAT
-        ============================================================
-
-        Return EXACTLY ONE Markdown Python code block and NOTHING ELSE.
-
-        Required format:
-
-        ```python
-        def search_step(features, rng):
-            if features["phase"] == "destroy":
-                # Your complete destroy implementation
-                ...
-
-            elif features["phase"] == "repair":
-                # Your complete repair implementation
-                ...
-
+            if parent == "reference":
+                parts.append("HUMAN REFERENCE: choose the bottleneck robot's best window by released minus "
+                             "processing, fill with randomly chosen tasks, then choose tasks by exact "
+                             "insertion regret and retain low-makespan reconstruction alternatives. "
+                             "Design a different scoring rule within the new interface.")
+                path = self.out / "behavior" / "reference.json"
+                if path.is_file():
+                    trace = read(path)
+                    if trace.get("valid"):
+                        measured = [{k: row[k] for k in ("instance_id", "before", "after")}
+                                    for row in trace["rows"][:2]]
+                        parts.append("REFERENCE PROBE (not full solve): " + json.dumps(measured))
             else:
-                raise ValueError("unknown phase")
-        ```
-
-        The example above is only a structural template.
-        Replace all placeholders with complete executable logic.
-
-        Do NOT return:
-        - JSON objects or JSON arrays.
-        - A dictionary containing name, description or code.
-        - Multiple Python code blocks.
-        - Natural-language explanations outside the code block.
-        - Pseudocode or incomplete functions.
-
-        Include a short function docstring describing your structural
-        hypothesis and the main decision mechanism.
-
-        The code must be complete, executable and implement BOTH phases.
-        """
-            )
-
-        return "\n".join(prompt_parts)
+                path = ROOT / record["policy_source"]
+                if sha(path) != record["policy_hash"]:
+                    raise RuntimeError("parent policy source drift")
+                parts.append(f"PARENT POLICY {parent}:\n" + path.read_text(encoding="utf-8"))
+        if mode in {"elite_improvement", "complementary"}:
+            feedback = []
+            for pid in self.survivors()[:5]:
+                rec = self.archive[pid]
+                group = self.groups[rec["group"]]
+                feedback.append({"id": pid, "description": rec.get("description"),
+                                 "score": group["score"], "relative_by_instance": dict(zip(
+                                     (e["instance_id"] for e in self.entries["development"]),
+                                     group["relative_by_instance"]))})
+            parts.append("DEVELOPMENT FEEDBACK (lower is better): " + json.dumps(feedback))
+        if repair_error:
+            parts.append(f"PREVIOUS REPLY FAILED: {repair_error}\nRegenerate both functions in the same mode.")
+        return "\n\n".join(parts)
 
     
 
     def request(self, name, round_id, operation, parents, repair_error=None):
-        """This is the paid-provider boundary: --prepare/--preview do not enter."""
+        """Persist raw score source and assembled executable source separately."""
         if len(self.ledger) >= self.cfg["max_requests"]:
             return None
-        # Validate provider setup BEFORE allocating a request directory.
         runtime = replace(load_from_env(), max_retries=0, temperature=None,
                           max_output_tokens=int(self.cfg["max_output_tokens"]))
         if runtime.provider not in {"langchain_openai_compatible", "langchain"}:
             raise ValueError("real provider required")
+        prompt = self.build_prompt(name, round_id, operation, parents, repair_error)
+        chat_model = build_langchain_chat_model(runtime)
         folder = self.out / "requests" / f"{len(self.ledger)+1:02d}_{name}"
         folder.mkdir(parents=True, exist_ok=False)
-        prompt = self.build_prompt(name, round_id, operation, parents, repair_error)
         prompt_file = folder / "prompt.txt"
         prompt_file.write_text(prompt, encoding="utf-8")
         provider = LangChainOperatorEvolutionProvider(
-            build_langchain_chat_model(runtime), raw_response_dir=folder,
+            chat_model, raw_response_dir=folder,
             requested_temperature=None)
         log = {"request": len(self.ledger)+1, "candidate": name, "round": round_id,
                "operation": operation, "parents": parents, "repair": bool(repair_error),
@@ -1087,15 +591,16 @@ class EvolutionV3:
                "status": "started", "max_retries": 0}
         self.ledger.append(log)
         save(self.out / "requests.json", self.ledger)
-        emit(stage="request", candidate=name, operation=operation, number=log["request"])
+        emit(stage="request", candidate=name, operation=operation, number=log["request"],
+             repair=bool(repair_error))
         started = perf_counter()
         try:
             if operation in {"de_novo", "human_guided"} and not repair_error:
                 drafts = provider.generate_operator_candidates(prompt, n=1,
-                    operator_type="structural", round_id=round_id)
+                    operator_type="structural_scores", round_id=round_id)
             else:
                 drafts = provider.revise_operator_candidates(prompt, {}, n=1,
-                    operator_type="structural", round_id=round_id)
+                    operator_type="structural_scores", round_id=round_id)
             log.update(status="success" if drafts else "parse_failure",
                        metadata=provider.last_call_metadata)
         except Exception as exc:
@@ -1107,13 +612,15 @@ class EvolutionV3:
         if not drafts:
             return None
         draft = drafts[0]
+        policy = folder / "policy.py"
         source = folder / "candidate.py"
-        source.write_text(draft.code, encoding="utf-8")
+        policy.write_text(draft.code, encoding="utf-8")
+        source.write_text(assemble_score_source(policy.read_text(encoding="utf-8")), encoding="utf-8")
         old = self.archive.get(name)
         record = {"id": name, "origin": "llm", "parents": parents,
                   "parent_hashes": [self.archive[x]["hash"] for x in parents],
-                  "round": round_id, "operation": operation,
-                  "description": draft.description,
+                  "round": round_id, "operation": operation, "description": draft.description,
+                  "policy_source": str(policy.relative_to(ROOT)), "policy_hash": sha(policy),
                   "source": str(source.relative_to(ROOT)), "hash": sha(source),
                   "pair": [name + ":destroy", name + ":repair"],
                   "request": log["request"], "valid": False,
@@ -1289,28 +796,45 @@ class EvolutionV3:
         return data
 
     def candidate(self, name, round_id, operation, parents):
-        """Generate/validate candidate ONLY; never run full Development here."""
+        """Validate policy source and behavior; at most one extra model request."""
         record = self.archive.get(name)
         if record and record.get("evaluation_status") in {
             "behavior_valid", "racing", "pruned", "fully_evaluated", "failed", "duplicate"
         }:
             return record
+        attempts = 2 if self.cfg.get("allow_engineering_repair", False) else 1
+        calls = [x for x in self.ledger if x["candidate"] == name]
         if record is None:
-            if any(x["candidate"] == name for x in self.ledger):
-                return None  # uncertain API call: never replay automatically
-            record = self.request(name, round_id, operation, parents)
-        if record is None:
-            return None
-        max_attempts = 2 if self.cfg.get("allow_engineering_repair", False) else 1
-        for attempt in range(max_attempts):
+            if not calls:
+                record = self.request(name, round_id, operation, parents)
+                calls = [x for x in self.ledger if x["candidate"] == name]
+            if record is None:
+                # Only retry a recorded, known parse failure; never replay an uncertain call.
+                if attempts == 2 and len(calls) == 1 and calls[0]["status"] == "parse_failure":
+                    record = self.request(name, round_id, operation, parents,
+                        repair_error="Incomplete or unparseable model response; generate both score functions.")
+                if record is None:
+                    return None
+        startup_retried = False
+        while True:
+            policy_path = ROOT / record["policy_source"]
+            source_path = ROOT / record["source"]
+            raw = policy_path.read_text(encoding="utf-8")
+            if (sha(policy_path) != record["policy_hash"] or sha(source_path) != record["hash"]
+                    or source_path.read_text(encoding="utf-8") != assemble_score_source(raw)):
+                raise RuntimeError(f"candidate source drift: {name}")
             try:
-                validate_candidate_source(
-                    (ROOT / record["source"]).read_text(encoding="utf-8"), "structural")
+                tree = validate_score_source(raw)
+                description = " | ".join((ast.get_docstring(node) or "")[:240]
+                    for node in tree.body if isinstance(node, ast.FunctionDef)).strip(" |")
+                if description:
+                    record["description"] = description
                 b = self.behavior(name)
                 if not b.get("valid"):
                     raise ValueError(b.get("error", "invalid candidate behavior"))
                 duplicate = next((x["id"] for x in self.archive.values()
-                                  if x["id"] != name and x.get("fingerprint") == b["fingerprint"]), None)
+                    if x["id"] != name and x.get("fingerprint") == b["fingerprint"]), None)
+                record.pop("error", None)
                 if duplicate:
                     record.update(valid=False, evaluation_status="duplicate",
                                   duplicate_of=duplicate, fingerprint=b["fingerprint"])
@@ -1320,10 +844,19 @@ class EvolutionV3:
                 self.persist()
                 return record
             except Exception as exc:
+                error = str(exc)
                 record.update(valid=False, error=f"{type(exc).__name__}: {exc}",
                               evaluation_status="failed")
                 self.persist()
-                if attempt + 1 >= max_attempts:
+                emit(stage="candidate_failed", candidate=name, request=record["request"], error=error)
+                startup_timeout = any(msg in error for msg in (
+                    "Candidate host import timed out", "Candidate import timed out"))
+                used = sum(x["candidate"] == name for x in self.ledger)
+                if startup_timeout:
+                    if startup_retried:
+                        return record
+                    startup_retried = True  # Retry the same source, not the LLM.
+                elif used >= attempts or len(self.ledger) >= self.cfg["max_requests"]:
                     return record
                 old_behavior = self.out / "behavior" / f"{name}.json"
                 if old_behavior.exists():
@@ -1331,10 +864,12 @@ class EvolutionV3:
                     while old_behavior.with_name(f"{name}_failed_{idx:03d}.json").exists():
                         idx += 1
                     old_behavior.rename(old_behavior.with_name(f"{name}_failed_{idx:03d}.json"))
-                record = self.request(name, round_id, operation, parents, repair_error=str(exc))
-                if record is None:
-                    return None
-        return record
+                if startup_timeout:
+                    continue
+                revised = self.request(name, round_id, operation, parents, repair_error=error)
+                if revised is None:
+                    return record  # Preserve failed candidate if the repair reply is unusable.
+                record = revised
 
     def survivors(self):
         """Only candidates with complete, valid Development scores become parents."""
@@ -1602,10 +1137,11 @@ class EvolutionV3:
             modes = self._mode_schedule(round_id, population)
             new_ids = []
             for index, mode in enumerate(modes[:int(self.cfg["children_per_round"])]):
-                if len(self.ledger) >= self.cfg["max_requests"]:
-                    break
+                name = f"r{round_id}_c{index+1}"
+                if len(self.ledger) >= self.cfg["max_requests"] and name not in self.archive:
+                    continue
                 parents = self._parents_for_mode(mode, population)
-                record = self.candidate(f"r{round_id}_c{index+1}", round_id, mode, parents)
+                record = self.candidate(name, round_id, mode, parents)
                 if record is not None:
                     new_ids.append(record["id"])
             # A crash after any provider call is recoverable through archive/ledger.
