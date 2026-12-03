@@ -22,18 +22,19 @@ import random
 from time import perf_counter
 
 from ..core.instance_loader import load_instance
-from ..core.incremental_route import RouteIncrementalEvaluator
 from ..core.models import MultiRobotSolution
 from ..heuristics.alns_solver import ALNSConfig
-from ..heuristics.population_alns import PopulationPairSolver
+from ..heuristics.direct_operator_solver import DirectDROperatorSolver
+from ..llm.operator_evolution.direct_registry import (
+    GENERATED_NAMES,
+    load_direct_candidate_proxies,
+    register_direct_candidates,
+)
 from ..heuristics.priced_local_search import run_priced_local_search
-from ..llm.operator_evolution.candidate_execution import CandidateProxy
 from ..llm.operator_evolution.candidate_security import (
     code_sha256,
     validate_candidate_source,
 )
-from ..llm.operator_evolution.persistent_candidate_execution import PersistentCandidateProxy
-from ..llm.operator_evolution.direct_protocols import DirectRepairContext
 from ..llm.operator_evolution.provider_factory import build_provider
 from ..llm.prompts.direct_dr import (
     MANUAL_DESTROY_SEED,
@@ -47,12 +48,6 @@ ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUTPUT = ROOT / "outputs" / "direct_dr_evolution_v1"
 MANUAL_DESTROY = "bottleneck_route_destroy"
 MANUAL_REPAIR = "regret_k_insertion"
-GENERATED_NAMES = {
-    "destroy_seeded": "llm_destroy_seeded",
-    "destroy_novel": "llm_destroy_novel",
-    "repair_seeded": "llm_repair_seeded",
-    "repair_novel": "llm_repair_novel",
-}
 
 
 def read_json(path: Path):
@@ -187,7 +182,6 @@ def _save_draft(out: Path, name: str, kind: str, draft, prompt: str,
     records[name] = record
     write_json(manifest_path, records)
     return record
-
 
 
 def _parse_direct_raw_response(raw_path: Path, operator_type: str, round_id: int):
@@ -347,146 +341,12 @@ def generate(out: Path) -> None:
     print(f"Generated and saved {len(records)} direct D/R candidates.")
 
 
-class DirectDROperatorSolver(PopulationPairSolver):
-    """Population solver using full D/R functions and exact Repair pricing."""
-
-    def _wrap_external_destroy(self, external_fn, operator_name: str):
-        def wrapped(solution, evaluation, remove_count):
-            from ..llm.operator_evolution.protocols import DestroyContext
-
-            context = DestroyContext(
-                instance=self.instance,
-                per_robot_costs=list(evaluation.per_robot_costs),
-                route_costs_makespan=evaluation.makespan,
-                remove_count=remove_count,
-            )
-            candidate_rng = random.Random(self.rng.getrandbits(64))
-            outcome = self._execute_external(
-                external_fn,
-                (
-                    MultiRobotSolution(routes=[list(route) for route in solution.routes]),
-                    context,
-                    candidate_rng,
-                ),
-            )
-            if outcome.status != "success":
-                self._record_execution_fallback("destroy", operator_name, outcome)
-                return self._random_destroy(solution, evaluation, remove_count)
-
-            self.generated_route_dp_calls += outcome.route_dp_calls
-            self.generated_route_dp_cache_misses += outcome.route_dp_cache_misses
-            try:
-                partial = outcome.result.partial_solution
-                removed = list(outcome.result.removed_tasks)
-            except Exception as exc:
-                self._record_fallback(
-                    "destroy", operator_name, "contract_validation",
-                    f"invalid destroy result: {type(exc).__name__}: {exc}",
-                    execution_status="invalid_result", outcome=outcome,
-                )
-                return self._random_destroy(solution, evaluation, remove_count)
-
-            if (
-                len(removed) != min(remove_count, self.instance.task_count)
-                or not self._is_valid_destroy_partition(solution, partial, removed)
-            ):
-                self._record_fallback(
-                    "destroy", operator_name, "contract_validation",
-                    "destroy returned an inconsistent task partition",
-                    execution_status="invalid_solution", outcome=outcome,
-                )
-                return self._random_destroy(solution, evaluation, remove_count)
-            return partial, removed
-
-        return wrapped
-
-    def _wrap_external_repair(self, external_fn, operator_name: str):
-        def wrapped(partial_solution, removed_tasks, partial_eval):
-            bottleneck = 0
-            if partial_eval.per_robot_costs:
-                bottleneck = max(
-                    range(len(partial_eval.per_robot_costs)),
-                    key=partial_eval.per_robot_costs.__getitem__,
-                )
-            pricing = RouteIncrementalEvaluator(
-                self.cost_matrix,
-                self.states_by_task,
-                cache_limit=64,
-            )
-            context = DirectRepairContext(
-                instance=self.instance,
-                per_robot_costs=list(partial_eval.per_robot_costs),
-                route_costs_makespan=partial_eval.makespan,
-                bottleneck_route_id=int(bottleneck),
-                insertion_pricer=pricing,
-            )
-            candidate_rng = random.Random(self.rng.getrandbits(64))
-            outcome = self._execute_external(
-                external_fn,
-                (
-                    MultiRobotSolution(routes=[list(route) for route in partial_solution.routes]),
-                    list(removed_tasks),
-                    context,
-                    candidate_rng,
-                ),
-            )
-            if outcome.status != "success":
-                self._record_execution_fallback("repair", operator_name, outcome)
-                return self._greedy_insertion(partial_solution, removed_tasks, partial_eval)
-
-            self.generated_route_dp_calls += outcome.route_dp_calls
-            self.generated_route_dp_cache_misses += outcome.route_dp_cache_misses
-            try:
-                repaired = outcome.result.solution
-            except Exception as exc:
-                self._record_fallback(
-                    "repair", operator_name, "contract_validation",
-                    f"invalid repair result: {type(exc).__name__}: {exc}",
-                    execution_status="invalid_result", outcome=outcome,
-                )
-                return self._greedy_insertion(partial_solution, removed_tasks, partial_eval)
-
-            if not self._is_valid_full_solution(repaired):
-                self._record_fallback(
-                    "repair", operator_name, "contract_validation",
-                    "repair returned an invalid or incomplete solution",
-                    execution_status="invalid_solution", outcome=outcome,
-                )
-                return self._greedy_insertion(partial_solution, removed_tasks, partial_eval)
-            return repaired
-
-        return wrapped
-
-
 def _candidate_proxies(out: Path, timeout_ms: float):
-    records = read_json(out / "candidates.json")
-    proxies = {}
-    for key, record in records.items():
-        path = ROOT / record["path"]
-        source = path.read_text(encoding="utf-8")
-        if code_sha256(source) != record["sha256"]:
-            raise ValueError(f"Candidate source changed after generation: {key}")
-        validate_candidate_source(source, record["operator_type"])
-        cold = CandidateProxy(
-            path=path,
-            operator_type=record["operator_type"],
-            expected_code_hash=record["sha256"],
-            timeout_ms=timeout_ms,
-        )
-        proxies[key] = PersistentCandidateProxy.from_validated(cold)
-    return proxies
+    return load_direct_candidate_proxies(out, ROOT, timeout_ms)
 
 
 def _register_candidates(solver: DirectDROperatorSolver, proxies: dict):
-    names = {}
-    for key, proxy in proxies.items():
-        operator_name = GENERATED_NAMES[key]
-        if key.startswith("destroy_"):
-            solver.register_development_destroy(proxy, name=operator_name)
-        else:
-            solver.register_development_repair(proxy, name=operator_name)
-        names[key] = operator_name
-    return names
+    return register_direct_candidates(solver, proxies)
 
 
 def _new_solver(config: dict, *, seed: int | None = None):

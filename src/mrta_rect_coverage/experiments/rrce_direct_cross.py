@@ -21,7 +21,8 @@ from ..heuristics.alns_solver import ALNSConfig
 from ..llm.operator_evolution.candidate_execution import CandidateProxy
 from ..llm.operator_evolution.candidate_security import code_sha256, validate_candidate_source
 from ..llm.operator_evolution.persistent_candidate_execution import PersistentCandidateProxy
-from .direct_dr_evolution_v1 import DirectDROperatorSolver, GENERATED_NAMES
+from ..heuristics.direct_operator_solver import DirectDROperatorSolver
+from ..llm.operator_evolution.direct_registry import GENERATED_NAMES
 
 ROOT = Path(__file__).resolve().parents[3]
 INSTANCE_ID = 'development/HV-GEOM/R2_T20_0'

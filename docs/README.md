@@ -4,7 +4,7 @@ Read the current normative documents first. Historical plans and experiment repo
 
 ## Active implementation entry
 
-The maintained solver entry is `src/mrta_rect_coverage/experiments/structural_evolution_v3.py`; it controls LLM candidate generation and statistical racing over the independent Population-ALNS solver. `src/mrta_rect_coverage/experiments/racing.py` remains a separate utility module. Historical experiment controllers and their tests are stored under `../archive/`.
+The current Direct D/R development entry is `src/mrta_rect_coverage/experiments/direct_dr_evolution_v1.py` (generation, Smoke and initial evaluation), `src/mrta_rect_coverage/experiments/rrce_direct_cross.py` (3x3 frozen-state Cross Probe), and `src/mrta_rect_coverage/experiments/rrce/portfolio.py` (multi-pair Population LNS validation). The earlier `structural_evolution_v3.py` Score Policy controller is retained as frozen historical code; its dependencies remain available for reproducibility.
 
 ## Current Normative Documents
 
@@ -61,3 +61,8 @@ The documents below preserve prior hypotheses, draft designs, or phase-specific 
 ## Known-Issue Register
 
 The checked code concerns and their scope are recorded in [`program_status_and_design.md`](program_status_and_design.md). Historical explanatory material that remains useful but is not implementation evidence includes [`literature_gap_matrix.md`](literature_gap_matrix.md). `legacy_specs/` remains intact; its old interface test is a cleanup candidate only and was not changed in this documentation pass.
+
+
+## Current RRCE Direct D/R Architecture
+
+- [`rrce_architecture.md`](rrce_architecture.md): current Direct D/R, compatibility-graph and adaptive Population LNS architecture, with implementation status.

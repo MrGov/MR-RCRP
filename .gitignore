@@ -11,3 +11,4 @@ coverage/
 .mypy_cache/
 .pytest_cache/
 *.egg-info/
+.rrce_upgrade_backup/

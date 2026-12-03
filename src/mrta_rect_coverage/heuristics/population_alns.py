@@ -17,7 +17,7 @@ from .alns_solver import (
     _dp_greedy_constructor,
 )
 from .search_budget import SearchBudgetExhausted
-from .structural_search import PairPortfolioSolver
+from .pair_portfolio import PairPortfolioSolver
 from .constructors import (
     round_robin_constructor,
     spatial_sort_constructor,

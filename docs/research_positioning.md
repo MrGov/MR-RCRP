@@ -1,6 +1,6 @@
 # Current Research Positioning
 
-**Active code path (2026-11-30):** the maintained upper-level controller is V3 LLM Evolution + Statistical Racing in `experiments/structural_evolution_v3.py`, with Population-ALNS as its lower-level solver. This identifies the current implementation entry; the experiment records below retain their original scope, outcomes, and limitations.
+**Active research development path (2026-12-03):** RRCE Direct D/R. The current implementation generates complete Destroy/Repair programs, validates and cross-probes them, and is now adding adaptive multi-pair Population LNS. The earlier V3 Score Policy controller and its experiment records are frozen historical material; their original outcomes and limitations remain unchanged.
 
 ## Objective
 
@@ -58,7 +58,7 @@ Potential contributions must be selected from evidence, not fixed in advance. Ca
 
 Current records include positive, negative, mixed, and inconclusive results. E17 reports a small-sample candidate-quality contrast between `F1_scalar` and `F2_dataset`; E18 records selected source identities; E19 reports small and mixed deployment differences. E20, E16, E22, E23, and E25 preserve negative or inconclusive outcomes for their specific interventions. E24 reports an efficiency change and a small exploratory end-to-end contrast; it does not establish the central LLM-evolution contribution. See [`program_status_and_design.md`](program_status_and_design.md) for current interpretation limits and verified implementation questions.
 
-No one of DP evidence, audit feedback, or complementary portfolios is declared the unique next path. They remain alternatives to compare against the central question: what verifiable, problem-relevant increment does the LLM-assisted evolution mechanism add to a strong and correctly measured solver?
+The current development path is complete-program Direct D/R evolution with pair-level complementarity and adaptive Population LNS. DP-evidence and decision-audit feedback remain historical alternatives, not active implementation requirements. Compatibility-aware selection and upper/lower feedback are hypotheses to validate, not established contributions.
 
 ## Claim Boundaries
 

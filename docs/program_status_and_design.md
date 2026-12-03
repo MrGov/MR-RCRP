@@ -1,5 +1,7 @@
 # Program Status and Evidence Boundaries
 
+**Current RRCE direction (2026-12-03):** Direct D/R complete-program generation, 3x3 Cross Probe and adaptive multi-pair Population LNS are the active development path. The V3 Score Policy controller and its historical experiment family are frozen and retained for provenance. The compatibility graph and full upper-level co-evolution loop are not yet implemented. The dated records below preserve their original historical scope.
+
 This page preserves the factual status and evidence recorded in its dated entries; it is not an authorization to run providers, experiments, or locked data. As of 2026-11-30, the active code path is V3 LLM Evolution + Statistical Racing over Population-ALNS. The experiment findings below retain their original scope and are historical evidence, not current algorithm entry points.
 
 **Current development scope (2026-11-04):** `constructor_followup_005` completes
