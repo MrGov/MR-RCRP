@@ -1,0 +1,332 @@
+[
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s001",
+    "origin": "manual_final",
+    "routes": [
+      [
+        19,
+        5,
+        10,
+        2,
+        7,
+        13,
+        11,
+        4,
+        6,
+        18,
+        14
+      ],
+      [
+        8,
+        16,
+        3,
+        17,
+        12,
+        15,
+        20,
+        9,
+        1
+      ]
+    ],
+    "makespan": 2394.0,
+    "seed": 23
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s002",
+    "origin": "initial_population",
+    "routes": [
+      [
+        5,
+        8,
+        9,
+        1,
+        16,
+        15,
+        3,
+        17,
+        4
+      ],
+      [
+        19,
+        10,
+        14,
+        6,
+        2,
+        7,
+        13,
+        11,
+        12,
+        18,
+        20
+      ]
+    ],
+    "makespan": 2610.0,
+    "seed": 24
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s003",
+    "origin": "initial_population",
+    "routes": [
+      [
+        19,
+        6,
+        4,
+        14,
+        10,
+        5,
+        18,
+        8,
+        2,
+        7
+      ],
+      [
+        20,
+        16,
+        13,
+        15,
+        1,
+        11,
+        9,
+        12,
+        17,
+        3
+      ]
+    ],
+    "makespan": 3397.0,
+    "seed": 25
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s004",
+    "origin": "initial_population",
+    "routes": [
+      [
+        9,
+        8,
+        19,
+        1,
+        5,
+        20,
+        10,
+        14,
+        15,
+        16
+      ],
+      [
+        6,
+        3,
+        18,
+        2,
+        12,
+        7,
+        17,
+        13,
+        11,
+        4
+      ]
+    ],
+    "makespan": 3474.0,
+    "seed": 26
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s005",
+    "origin": "initial_population",
+    "routes": [
+      [
+        9,
+        8,
+        19,
+        1,
+        5,
+        20,
+        10,
+        14,
+        15,
+        18,
+        16
+      ],
+      [
+        3,
+        6,
+        13,
+        17,
+        7,
+        2,
+        4,
+        11,
+        12
+      ]
+    ],
+    "makespan": 3631.0,
+    "seed": 27
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s006",
+    "origin": "initial_population",
+    "routes": [
+      [
+        3,
+        19,
+        4,
+        14,
+        10,
+        5,
+        6,
+        18,
+        7
+      ],
+      [
+        20,
+        16,
+        13,
+        15,
+        1,
+        8,
+        11,
+        2,
+        9,
+        12,
+        17
+      ]
+    ],
+    "makespan": 3763.0,
+    "seed": 28
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s007",
+    "origin": "manual_perturbed",
+    "routes": [
+      [
+        19,
+        5,
+        10,
+        2,
+        7,
+        13,
+        11,
+        4,
+        6,
+        16,
+        18,
+        14
+      ],
+      [
+        8,
+        3,
+        17,
+        12,
+        15,
+        20,
+        9,
+        1
+      ]
+    ],
+    "makespan": 2716.0,
+    "seed": 29
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s008",
+    "origin": "manual_perturbed",
+    "routes": [
+      [
+        19,
+        5,
+        10,
+        20,
+        2,
+        7,
+        13,
+        11,
+        4,
+        6,
+        18,
+        14
+      ],
+      [
+        8,
+        16,
+        1,
+        3,
+        17,
+        12,
+        15,
+        9
+      ]
+    ],
+    "makespan": 2630.0,
+    "seed": 30
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s009",
+    "origin": "manual_perturbed",
+    "routes": [
+      [
+        19,
+        10,
+        2,
+        15,
+        7,
+        13,
+        11,
+        4,
+        5,
+        6,
+        18,
+        3,
+        14
+      ],
+      [
+        8,
+        16,
+        17,
+        12,
+        20,
+        9,
+        1
+      ]
+    ],
+    "makespan": 3798.0,
+    "seed": 31
+  },
+  {
+    "instance_id": "development/HV-GEOM/R2_T20_0",
+    "state_id": "s010",
+    "origin": "manual_perturbed",
+    "routes": [
+      [
+        19,
+        5,
+        10,
+        2,
+        7,
+        13,
+        11,
+        4,
+        6,
+        18,
+        14
+      ],
+      [
+        8,
+        12,
+        16,
+        3,
+        17,
+        15,
+        20,
+        9,
+        1
+      ]
+    ],
+    "makespan": 2530.0,
+    "seed": 32
+  }
+]
