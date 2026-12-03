@@ -68,9 +68,8 @@ class StructuralExecutor:
     def __call__(self,features,rng):
         # Pipe serialization gives the child an isolated input object; a host-side
         # deepcopy would duplicate the same large feature graph before pickling.
-        outcome=self.backend.execute((features,rng),
-                                     timeout_ms=min(self.backend.timeout_ms,
-                                         max(1.,1000*features.get('budget_remaining_seconds',1e6))))
+        # Fixed per-call safety timeout; independent of the global search budget.
+        outcome=self.backend.execute((features,rng), timeout_ms=self.backend.timeout_ms)
         started=perf_counter()
         self.samples.append({k:getattr(outcome,k) for k in
                              ('status','wall_time_ms','runtime_ms','startup_ms','validation_import_ms')})
@@ -150,10 +149,10 @@ class StructuralKernel:
         self._active_record=None
 
     def _check(self,phase):
-        deadline=getattr(self.solver,'_structural_deadline',None)
-        if deadline is not None and perf_counter()>=deadline:
-            self._finish_record('budget_exhausted',phase=phase,detail='wall-clock deadline reached')
-            raise SearchBudgetExhausted(phase,detail='wall-clock deadline reached')
+        # Global time is checked only between complete search units:
+        # generations for PopulationPairSolver, iterations for ALNSSolver.
+        # Keep this hook for structural phase instrumentation / future local guards.
+        return None
 
     def _priced(self,phase,fn,*args,units=1):
         self._check(phase)
@@ -171,26 +170,17 @@ class StructuralKernel:
 
     def _decide(self,features):
         self._check(features['phase']+'_before_strategy')
-        remaining=None
-        deadline=getattr(self.solver,'_structural_deadline',None)
-        if deadline is not None: remaining=max(0.,deadline-perf_counter())
-        features['budget_remaining_seconds']=remaining if remaining is not None else 1e6
+        # Compatibility field for existing candidate policies. The global
+        # deadline is intentionally not exposed inside an active generation.
+        features['budget_remaining_seconds']=1e6
         rng=random.Random(self.solver.rng.getrandbits(64))
         started=perf_counter()
         self._active_record['policy_calls']+=1
         self._active_record['phase_calls']['strategy_execution']+=1
-        exhausted=False
         try:
             value=self.policy(features,rng)
-        except Exception:
-            exhausted=deadline is not None and perf_counter()>=deadline
-            if not exhausted: raise
         finally:
             self._active_record['phase_costs']['strategy_execution']+=perf_counter()-started
-        if exhausted:
-            phase=features['phase']+'_strategy_execution'
-            self._finish_record('budget_exhausted',phase=phase,detail='strategy call consumed remaining wall-clock budget')
-            raise SearchBudgetExhausted(phase,detail='strategy call consumed remaining wall-clock budget')
         self._check(features['phase']+'_after_strategy')
         return value
 
@@ -332,7 +322,6 @@ class PairPortfolioSolver(ALNSSolver):
         self.deployment_stats={}
         self.pair_weights={}
         self._pair_segment={}
-        self._structural_deadline=None
 
     def add_kernel(self,name,kernel):
         for group,fn in [('destroy',kernel.destroy),('repair',kernel.repair)]:
@@ -381,8 +370,6 @@ class PairPortfolioSolver(ALNSSolver):
 
     def solve(self):
         if not self.pairs: raise ValueError('set deployment before solve')
-        self._structural_deadline=(perf_counter()+self.config.max_runtime_seconds
-                                   if self.config.max_runtime_seconds is not None else None)
         result=super().solve()
         for h in result.iteration_history:
             h['pair_reward']=h['score_effective']
@@ -390,6 +377,3 @@ class PairPortfolioSolver(ALNSSolver):
             h['reward_attribution']={'pair':h['selection_action'],'members':'not_attributed'}
         return result
 
-    def _check_iteration_budget(self):
-        if self._structural_deadline is not None and perf_counter()>=self._structural_deadline:
-            raise SearchBudgetExhausted('before_local_search',detail='wall-clock deadline reached')

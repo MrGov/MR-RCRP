@@ -73,7 +73,7 @@ RepairFn = Callable[[MultiRobotSolution, List[int], SolutionEvaluation], MultiRo
 @dataclass
 class ALNSConfig:
     iterations: int | None = 200
-    max_runtime_seconds: float | None = None  # Both limits: stop at the first reached.
+    max_runtime_seconds: float | None = None  # Nominal search budget; checked between complete search units.
     destroy_fraction: float = 0.25
     acceptance: str = "improvement_only"  # or "simulated_annealing"
     initial_temperature: float | None = 5.0  # None calibrates from initial makespan.
@@ -151,6 +151,9 @@ class ALNSConfig:
     B1 traces bit for bit.
     """
 
+    local_search_max_iterations: int | None = None
+    """LS pass limit; None preserves solver-specific historical defaults."""
+
     decision_audit: bool = False
     """Record an exact decision-level audit of every destroy and repair call.
 
@@ -215,6 +218,11 @@ class ALNSConfig:
             raise ValueError("segment_length >= 1 and 0 < reaction_factor <= 1 required")
         if self.operator_minimum_uses < 0:
             raise ValueError("operator_minimum_uses must be nonnegative")
+        if (self.local_search_max_iterations is not None
+                and (isinstance(self.local_search_max_iterations, bool)
+                     or not isinstance(self.local_search_max_iterations, int)
+                     or self.local_search_max_iterations < 1)):
+            raise ValueError("local_search_max_iterations must be a positive integer or None")
         if not 0 < self.initial_acceptance_probability < 1 or not 0 < self.initial_worsening_fraction < 1:
             raise ValueError("initial probability and worsening fraction must be in (0, 1)")
         if not 0 < self.final_temperature_ratio <= 1 or not 0 < self.cooling_rate <= 1:
@@ -257,7 +265,7 @@ class ALNSResult:
     iteration_history: List[dict]
     operator_usage_stats: Dict[str, Dict[str, OperatorRecord]]
     fallback_events: List[dict] = field(default_factory=list)
-    runtime_seconds: float = 0.0  # solve(), including initial evaluation, excluding setup.
+    runtime_seconds: float = 0.0  # Search wall time after initialization.
     iterations_completed: int = 0
     route_dp_calls: int = 0
     route_dp_cache_misses: int = 0
@@ -275,6 +283,7 @@ class ALNSResult:
     decision_audit: dict | None = None
     incomplete_iterations: int = 0
     incomplete_iteration_records: List[dict] = field(default_factory=list)
+    initialization_seconds: float = field(default=0.0, kw_only=True)
 
 
 class ALNSSolver:
@@ -450,20 +459,20 @@ class ALNSSolver:
         self.segment_time_stats["destroy"][name] = [0.0, 0.0]
 
     def solve(self) -> ALNSResult:
-        started_at = perf_counter()
+        solve_started_at = perf_counter()
         if self.config.pair_selection_mode == "coupled" and (
             self.config.coupled_destroy_operator not in self.destroy_ops
             or self.config.coupled_repair_operator not in self.repair_ops
         ):
             raise ValueError("configured coupled pair must be registered before solve()")
-        calls_start = self.route_dp.statistics()["calls"] + self.generated_route_dp_calls
-        misses_start = self.route_dp.statistics()["cache_misses"] + self.generated_route_dp_cache_misses
         self.insertion_pricer.clear_cache()
         current_solution = MultiRobotSolution(routes=[list(route) for route in self.initial_solution.routes])
         self._full_evaluation_scope = "initial"
         current_eval = self.solution_evaluator.evaluate(current_solution)
         self._full_evaluation_scope = None
         initial_full_evaluation_seconds = self._full_evaluation_time["initial"]
+        calls_start = self.route_dp.statistics()["calls"] + self.generated_route_dp_calls
+        misses_start = self.route_dp.statistics()["cache_misses"] + self.generated_route_dp_cache_misses
 
         best_solution = MultiRobotSolution(routes=[list(route) for route in current_solution.routes])
         best_eval = current_eval
@@ -484,6 +493,10 @@ class ALNSSolver:
             if self.config.decision_audit or self.config.decision_driven_selection
             else None
         )
+
+        # Initial solution evaluation and setup are outside the search budget.
+        started_at = perf_counter()
+        initialization_seconds = started_at - solve_started_at
 
         iteration = 0
         termination_reason = "iterations"
@@ -518,18 +531,15 @@ class ALNSSolver:
                 destroy_seconds = perf_counter() - stage_started
                 phase_seconds["destroy_execution_seconds"] += destroy_seconds
 
-                self._check_iteration_budget()
                 stage_started = perf_counter()
                 partial_eval = self.solution_evaluator.evaluate_partial(partial_solution)
                 partial_evaluation_seconds = perf_counter() - stage_started
                 phase_seconds["partial_evaluation_seconds"] += partial_evaluation_seconds
 
-                self._check_iteration_budget()
                 stage_started = perf_counter()
                 repaired_solution = repair_fn(partial_solution, removed_tasks, partial_eval)
                 repair_seconds = perf_counter() - stage_started
                 phase_seconds["repair_execution_seconds"] += repair_seconds
-                self._check_iteration_budget()
             except SearchBudgetExhausted as exc:
                 termination_reason = "structural_budget"
                 incomplete_iteration_records.append({
@@ -562,23 +572,7 @@ class ALNSSolver:
             stage_started = perf_counter()
             self._full_evaluation_scope = "local_search"
             try:
-                self._check_iteration_budget()
-                if self.config.priced_local_search:
-                    # Identical decisions, priced from the exact route tables: the
-                    # reference scan pays one full Route-DP per candidate move,
-                    # which on 8x80 costs ~2 s per unsuccessful scan.
-                    refined_solution, refined_eval = run_priced_local_search(
-                        repaired_solution,
-                        self.solution_evaluator,
-                        self.insertion_pricer,
-                        max_iterations=1,
-                    )
-                else:
-                    refined_solution, refined_eval = run_stronger_local_search(
-                        repaired_solution,
-                        self.solution_evaluator,
-                        max_iterations=1,
-                    )
+                refined_solution, refined_eval = self._run_local_search(repaired_solution)
             except SearchBudgetExhausted as exc:
                 termination_reason = "structural_budget"
                 incomplete_iteration_records.append({
@@ -802,6 +796,7 @@ class ALNSSolver:
             operator_usage_stats=self.operator_stats,
             fallback_events=list(self.fallback_events),
             runtime_seconds=perf_counter() - started_at,
+            initialization_seconds=initialization_seconds,
             iterations_completed=iteration-len(incomplete_iteration_records),
             route_dp_calls=self.route_dp.statistics()["calls"] + self.generated_route_dp_calls - calls_start,
             route_dp_cache_misses=self.route_dp.statistics()["cache_misses"] + self.generated_route_dp_cache_misses - misses_start,
@@ -816,7 +811,7 @@ class ALNSSolver:
                 "full_evaluation_seconds": sum(self._full_evaluation_time.values()),
                 "other_seconds": max(
                     0.0,
-                    perf_counter() - started_at - initial_full_evaluation_seconds - sum(phase_seconds.values()),
+                    perf_counter() - started_at - sum(phase_seconds.values()),
                 ),
             },
             generated_operator_execution=self.generated_operator_execution,
@@ -833,9 +828,31 @@ class ALNSSolver:
             incomplete_iteration_records=incomplete_iteration_records,
         )
 
-    def _check_iteration_budget(self) -> None:
-        """Subclass hook for stopping before an iteration's next expensive phase."""
-        return None
+    def _run_local_search(
+        self,
+        solution: MultiRobotSolution,
+        *,
+        max_iterations: int | None = None,
+    ):
+        """Shared host-side LS implementation used by ALNS and Population ALNS."""
+        if max_iterations is None:
+            max_iterations = self.config.local_search_max_iterations
+        if max_iterations is None:
+            max_iterations = 1  # Preserve ordinary ALNSSolver's historical default.
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
+            raise ValueError("max_iterations must be a positive integer")
+        if self.config.priced_local_search:
+            return run_priced_local_search(
+                solution,
+                self.solution_evaluator,
+                self.insertion_pricer,
+                max_iterations=max_iterations,
+            )
+        return run_stronger_local_search(
+            solution,
+            self.solution_evaluator,
+            max_iterations=max_iterations,
+        )
 
     def _initial_temperature(self, makespan: float) -> float:
         if self.config.initial_temperature is not None:

@@ -16,8 +16,6 @@ from .alns_solver import (
     ALNSResult,
     _dp_greedy_constructor,
 )
-from .local_search import run_stronger_local_search
-from .priced_local_search import run_priced_local_search
 from .search_budget import SearchBudgetExhausted
 from .structural_search import PairPortfolioSolver
 from .constructors import (
@@ -355,6 +353,7 @@ class PopulationPairSolver(PairPortfolioSolver):
         if self.config.iteration_cost_penalty:
             raise ValueError("iteration_cost_penalty is not implemented in this population solver")
 
+        solve_started_at = perf_counter()
         init_started = perf_counter()
         self.insertion_pricer.clear_cache()
         population, base_makespan = self._initialize_population()
@@ -367,8 +366,8 @@ class PopulationPairSolver(PairPortfolioSolver):
 
         # Initialization above is not deducted from N*seconds_per_task.
         started_at = perf_counter()
+        initialization_seconds = started_at - solve_started_at
         deadline = started_at + self.config.max_runtime_seconds
-        self._structural_deadline = deadline  # shared with StructuralKernel
         calls_start = self.route_dp.statistics()["calls"] + self.generated_route_dp_calls
         misses_start = self.route_dp.statistics()["cache_misses"] + self.generated_route_dp_cache_misses
         history = []
@@ -394,8 +393,11 @@ class PopulationPairSolver(PairPortfolioSolver):
             accepted_count = 0
             generation_children = 0
             for parent_index in order:
-                #if perf_counter() >= deadline:
-                    #break
+                # Deliberately no global deadline check inside a generation.
+                # Once this generation starts, all parents receive a complete child
+                # and survivor selection finishes before the outer while checks time.
+                # if perf_counter() >= deadline:
+                #     break
                 parent = parents[parent_index]
                 iteration += 1
                 iter_started = perf_counter()
@@ -410,28 +412,26 @@ class PopulationPairSolver(PairPortfolioSolver):
                     partial, removed = self.destroy_ops[destroy_name](
                         parent.solution, parent.evaluation, remove_count)
                     destroy_s = perf_counter() - t
-                    #self._check_iteration_budget()
                     # if not self._is_valid_destroy_partition(parent.solution, partial, removed):
                     #     raise ValueError("destroy operator returned an invalid partition")
                     t = perf_counter()
                     partial_eval = self.solution_evaluator.evaluate_partial(partial)
                     partial_s = perf_counter() - t
-                    #self._check_iteration_budget()
                     t = perf_counter()
                     repaired = self.repair_ops[repair_name](partial, removed, partial_eval)
                     repair_s = perf_counter() - t
-                    #self._check_iteration_budget()
                     if not self._is_valid_full_solution(repaired):
                         raise ValueError("repair operator returned an invalid solution")
                     t = perf_counter()
 
-                    max_ls_iterations = self.instance.task_count
-                    if self.config.priced_local_search:
-                        child, child_eval = run_priced_local_search( repaired,self.solution_evaluator, self.insertion_pricer,max_iterations=max_ls_iterations)
-                    else:
-                        child, child_eval = run_stronger_local_search(repaired, self.solution_evaluator, max_iterations=max_ls_iterations)
+                    max_ls_iterations = self.config.local_search_max_iterations
+                    if max_ls_iterations is None:
+                        max_ls_iterations = self.instance.task_count
+                    child, child_eval = self._run_local_search(
+                        repaired,
+                        max_iterations=max_ls_iterations,
+                    )
                     local_s = perf_counter() - t
-                    #self._check_iteration_budget()
                     if not self._is_valid_full_solution(child):
                         raise ValueError("local search returned an invalid solution")
                 except SearchBudgetExhausted as exc:
@@ -536,6 +536,7 @@ class PopulationPairSolver(PairPortfolioSolver):
             operator_usage_stats=self.operator_stats,
             fallback_events=list(self.fallback_events),
             runtime_seconds=search_seconds,
+            initialization_seconds=initialization_seconds,
             iterations_completed=len(history),
             route_dp_calls=(self.route_dp.statistics()["calls"] + self.generated_route_dp_calls - calls_start),
             route_dp_cache_misses=(self.route_dp.statistics()["cache_misses"] + self.generated_route_dp_cache_misses - misses_start),

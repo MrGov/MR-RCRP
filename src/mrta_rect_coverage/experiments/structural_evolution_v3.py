@@ -243,10 +243,11 @@ class EvolutionV3:
         if float(c.get("seconds_per_task", 1.0)) <= 0:
             raise ValueError("seconds_per_task must be positive")
 
-    def config(self, seed, seconds=None, iterations=None):
+    def config(self, seed, seconds=None, iterations=None, local_search_max_iterations=None):
         return ALNSConfig.enhanced(iterations=iterations, max_runtime_seconds=seconds,
             random_seed=seed, priced_local_search=True, segment_length=10,
-            destroy_fraction=.2, capture_operator_states=False)
+            destroy_fraction=.2, capture_operator_states=False,
+            local_search_max_iterations=local_search_max_iterations)
 
     def seed(self):
         if self.archive:
@@ -322,7 +323,12 @@ class EvolutionV3:
         executors = {}
         try:
             inst = instance(e)
-            conf = self.config(seed, seconds=allowance, iterations=None)
+            conf = self.config(
+                seed,
+                seconds=allowance,
+                iterations=None,
+                local_search_max_iterations=inst.task_count if pairs is not None else None,
+            )
             if pairs is None:
                 solver = ALNSSolver(inst, constructor=self.cfg["constructor"], config=conf)
             else:
@@ -379,6 +385,7 @@ class EvolutionV3:
                 "incomplete_iterations": result.incomplete_iterations,
                 "incomplete_iteration_records": result.incomplete_iteration_records,
                 "solve_seconds": result.runtime_seconds,
+                "initialization_seconds": result.initialization_seconds,
                 "population_initialization_seconds": getattr(result, "population_initialization_seconds", 0),
                 "generations_completed": getattr(result, "generations_completed", None),
                 "generations_attempted": getattr(result, "generations_attempted", None),
