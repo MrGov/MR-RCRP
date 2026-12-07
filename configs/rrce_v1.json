@@ -1,0 +1,24 @@
+{
+  "upper_generations": 5,
+  "upper_lns_iterations": 100,
+  "operator_capacity_per_role": 5,
+  "max_self_debug_per_slot": 1,
+  "portfolio_max_edges": 6,
+  "evolution_seed": 23,
+  "seeds": [
+    23
+  ],
+  "destroy_fraction": 0.2,
+  "candidate_timeout_ms": 1500.0,
+  "lower_population_size": 10,
+  "lower_ls_max_iterations": 20,
+  "development_instances": [
+    "data/structural_benchmark_v1/development/HV-GEOM/R2_T20_0.txt",
+    "data/structural_benchmark_v1/development/BASE/R2_T20_0.txt",
+    "data/structural_benchmark_v1/development/BOTTLENECK/R2_T20_0.txt",
+    "data/structural_benchmark_v1/development/TRAVEL-HIGH/R2_T20_0.txt"
+  ],
+  "lower_seconds_per_task": 1.0,
+  "portfolio_min_edges": 4,
+  "selection_cost_penalty": 0.005
+}

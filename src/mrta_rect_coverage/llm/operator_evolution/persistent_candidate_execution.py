@@ -11,6 +11,7 @@ revision runner separately checks its reviewed source allowlist before use.
 from __future__ import annotations
 
 import multiprocessing
+import pickle
 from multiprocessing.reduction import ForkingPickler
 import sys
 import warnings
@@ -142,7 +143,23 @@ class PersistentCandidateProxy(CandidateProxy):
             response_payload = self._connection.recv_bytes()
             stages['return_wait'] = (perf_counter()-stage_started)*1000
             stage_started = perf_counter()
-            response = ForkingPickler.loads(response_payload)
+            try:
+                response = ForkingPickler.loads(response_payload)
+            except (ImportError, AttributeError, pickle.UnpicklingError) as exc:
+                stages['return_deserialize'] = (perf_counter()-stage_started)*1000
+                runtime = (perf_counter()-started)*1000
+                self.close()
+                # Candidate-defined result classes exist only in the worker's
+                # isolated module. Never import that generated module in the host.
+                if isinstance(exc, ImportError) and not (getattr(exc, 'name', '') or '').startswith('isolated_operator_'):
+                    return outcome('runtime_error', runtime=runtime,
+                                   message=f'Candidate process communication failed during result decoding: {type(exc).__name__}: {exc}')
+                hint = {
+                    'destroy': 'Import DestroyResult from mrta_rect_coverage.llm.operator_evolution.protocols and MultiRobotSolution from mrta_rect_coverage.core.models; return the project types with plain lists of integer task IDs and a string note.',
+                    'repair': 'Import RepairResult from mrta_rect_coverage.llm.operator_evolution.protocols and MultiRobotSolution from mrta_rect_coverage.core.models; return the project types with plain lists of integer task IDs and a string note.',
+                }.get(self.operator_type, 'Return the declared project result type with serializable fields.')
+                return outcome('invalid_result', runtime=runtime,
+                               message=f'Candidate result cannot be deserialized: {type(exc).__name__}: {exc}. {hint} Do not define replacement result or solution classes in candidate source.')
             stages['return_deserialize'] = (perf_counter()-stage_started)*1000
             runtime = (perf_counter()-started)*1000
             if response[0] != 'success':

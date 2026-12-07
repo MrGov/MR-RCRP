@@ -9,6 +9,13 @@ from ..llm.operator_evolution.direct_protocols import DirectRepairContext
 from .population_alns import PopulationPairSolver
 
 
+def _preserves_retained_routes(full, partial, removed):
+    """After filtering removed tasks, each robot's retained sequence must match."""
+    removed_set = set(removed)
+    return [[task for task in route if task not in removed_set]
+            for route in full.routes] == partial.routes
+
+
 class DirectDROperatorSolver(PopulationPairSolver):
     """Population solver using full D/R functions and exact Repair pricing."""
 
@@ -51,10 +58,11 @@ class DirectDROperatorSolver(PopulationPairSolver):
             if (
                 len(removed) != min(remove_count, self.instance.task_count)
                 or not self._is_valid_destroy_partition(solution, partial, removed)
+                or not _preserves_retained_routes(solution, partial, removed)
             ):
                 self._record_fallback(
                     "destroy", operator_name, "contract_validation",
-                    "destroy returned an inconsistent task partition",
+                    "destroy returned an inconsistent partition or changed retained membership/order",
                     execution_status="invalid_solution", outcome=outcome,
                 )
                 return self._random_destroy(solution, evaluation, remove_count)
@@ -108,10 +116,11 @@ class DirectDROperatorSolver(PopulationPairSolver):
                 )
                 return self._greedy_insertion(partial_solution, removed_tasks, partial_eval)
 
-            if not self._is_valid_full_solution(repaired):
+            if (not self._is_valid_full_solution(repaired)
+                    or not _preserves_retained_routes(repaired, partial_solution, removed_tasks)):
                 self._record_fallback(
                     "repair", operator_name, "contract_validation",
-                    "repair returned an invalid or incomplete solution",
+                    "repair returned an invalid solution or changed retained membership/order",
                     execution_status="invalid_solution", outcome=outcome,
                 )
                 return self._greedy_insertion(partial_solution, removed_tasks, partial_eval)
