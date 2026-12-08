@@ -11,6 +11,8 @@ import math
 from statistics import mean
 from time import perf_counter
 
+from ...heuristics.rrce_destroy_intensity import DestroyIntensityPolicy, DestroyIntensityState
+
 
 def clone(solution):
     from ...core.models import MultiRobotSolution
@@ -22,7 +24,7 @@ def retained(solution, removed):
     return [[t for t in route if t not in removed] for route in solution.routes]
 
 
-def rollout(solver, pair, iterations, *, exact_destroy=True):
+def rollout(solver, pair, iterations, *, exact_destroy=True, intensity_policy=None):
     """One fixed-pair LNS episode. Count attempted moves, not improvements.
 
     A failed generated operation invalidates the episode immediately. Its
@@ -36,15 +38,19 @@ def rollout(solver, pair, iterations, *, exact_destroy=True):
     if not math.isfinite(initial) or initial <= 0 or not solver._is_valid_full_solution(current):
         raise ValueError('Invalid initial solution')
     initial_temperature = solver._initial_temperature(initial)
-    remove_count = max(1, int(solver.config.destroy_fraction * solver.instance.task_count))
+    policy = intensity_policy or DestroyIntensityPolicy(solver.config.destroy_fraction, (), ())
+    intensity = DestroyIntensityState(policy)
     initial_routes = [list(r) for r in current.routes]
     history = [initial]
     removed_counts = []
+    requested_counts = []
     accepted = improvements = 0
     start = perf_counter()
     error = None
     failure = None
     for step in range(iterations):
+        remove_count = intensity.count(solver.instance.task_count)
+        requested_counts.append(remove_count)
         fallback_start = len(solver.fallback_events)
         partial, removed = solver.destroy_ops[d](clone(current), evaluation, remove_count)
         if len(solver.fallback_events) != fallback_start:
@@ -74,9 +80,11 @@ def rollout(solver, pair, iterations, *, exact_destroy=True):
         if take:
             current, evaluation = child, candidate
             accepted += 1
-        if candidate.makespan < best:
+        improved = candidate.makespan < best
+        if improved:
             best, best_solution = candidate.makespan, clone(child)
             improvements += 1
+        intensity.observe(improved)
         history.append(best)
     valid = failure is None and len(history) == iterations + 1
     return dict(valid=valid, iterations_attempted=(step+1 if iterations else 0),
@@ -84,7 +92,7 @@ def rollout(solver, pair, iterations, *, exact_destroy=True):
                 makespan=best if valid else None,
                 gain=(initial-best)/initial if valid else None,
                 best_routes=best_solution.routes if valid else None,
-                initial_routes=initial_routes, best_history=history, removed_counts=removed_counts,
+                initial_routes=initial_routes, best_history=history, removed_counts=removed_counts, requested_remove_counts=requested_counts,
                 accepted=accepted, global_improvements=improvements,
                 seconds=perf_counter()-start, failure=failure, error=error,
                 generated_execution=solver.generated_operator_execution)
@@ -115,7 +123,8 @@ class PairEvaluator:
                 names=self.population.attach_pairs(solver,[pair],self.output,self.stack,
                         self.config['candidate_timeout_ms'],evaluation=True,proxies=self.workers)
                 row=rollout(solver,names[0],self.config['upper_lns_iterations'],
-                            exact_destroy=self.population.records[pair[0]].origin!='manual')
+                            exact_destroy=self.population.records[pair[0]].origin!='manual',
+                            intensity_policy=DestroyIntensityPolicy.from_config(self.config))
                 row.update(instance_id=iid,seed=seed)
                 key=(iid,seed)
                 old=self.initial_routes.setdefault(key,row['initial_routes'])
@@ -151,6 +160,21 @@ class PairEvaluator:
         return build_rollout_graph(ds,rs,self.records)
 
 
+def search_progress(row):
+    """Compact executed-trajectory feedback, no new search evaluations."""
+    history = row.get('best_history') or []
+    if not row.get('valid') or len(history) < 2 or history[0] <= 0:
+        return None
+    moves = len(history) - 1
+    steps = [max(1, (moves * q + 3) // 4) for q in (1, 2, 3, 4)]
+    gains = [round((history[0] - history[k])/history[0], 6) for k in steps]
+    last = max((k for k in range(1, len(history)) if history[k] < history[k-1]), default=0)
+    counts = row.get('requested_remove_counts', [])
+    return dict(instance_id=row.get('instance_id'), seed=row.get('seed'),
+                steps=steps, best_gains=gains, last_improvement_step=last,
+                requested_size_counts={str(k):counts.count(k) for k in sorted(set(counts))})
+
+
 def build_rollout_graph(ds, rs, records):
     """Keep absolute quality and interaction separate; no zero imputation.
 
@@ -175,7 +199,8 @@ def build_rollout_graph(ds, rs, records):
              mean_seconds=evidence.get('mean_seconds'),
              episodes=len(evidence.get('episodes',[])),
              episode_gains=[row['gain'] for row in evidence.get('episodes',[]) if row.get('gain') is not None] if score is not None else [],
-             episode_seconds=[row['seconds'] for row in evidence.get('episodes',[]) if row.get('gain') is not None] if score is not None else []))
+             episode_seconds=[row['seconds'] for row in evidence.get('episodes',[]) if row.get('gain') is not None] if score is not None else [],
+             search_progress=[summary for row in evidence.get('episodes',[]) if (summary:=search_progress(row)) is not None] if score is not None else []))
     nodes=[]
     for ids,index,role in ((ds,0,'destroy'),(rs,1,'repair')):
         for oid in ids:

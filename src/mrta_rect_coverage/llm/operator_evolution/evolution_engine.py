@@ -15,6 +15,8 @@ import textwrap
 
 from .operator_population import OperatorPopulation, OperatorRecord, file_hash, text_hash
 from .operator_evaluator import PairEvaluator
+from .rrce_generation_policy import (generation_prompt, behavior_representatives,
+                                     crossover_partner, joint_partner, PROMPT_PROTOCOL)
 
 NATIVE = {
     'destroy': ('random_destroy','bottleneck_route_destroy','geometry_aware_destroy'),
@@ -218,86 +220,29 @@ class EvolutionEngine:
 
     def _source(self, oid):
         r=self.pop.records[oid];s=self.pop.source_file(self.output,oid).read_text(encoding='utf-8')
-        return source_method(s,r.entrypoint) if r.origin=='manual' else s
+        if r.origin!='manual':return s
+        # Include the native helper used by a reference where it matters.
+        methods=[r.entrypoint]
+        if r.entrypoint in ('_greedy_insertion','_bottleneck_balancing_insertion'):
+            methods.append('_best_insertion_for_task')
+        if r.role=='destroy':methods.append('_remove_tasks')
+        return '\n\n'.join(source_method(s,name) for name in methods)
 
     def _prompt(self, role, action, generation, parents, anchor, graph, feedback=None):
-        from ..prompts.direct_dr import (build_direct_destroy_prompt,build_direct_repair_prompt,
-                                         MANUAL_DESTROY_SEED,MANUAL_REPAIR_SEED)
-        # Executable starting examples for the initial seeded slots. Native
-        # methods in later prompts are reference logic, not a compatible API.
-        if action=='seeded':seed=MANUAL_DESTROY_SEED if role=='destroy' else MANUAL_REPAIR_SEED
-        elif parents and self.pop.records[parents[0]].origin!='manual':seed=self._source(parents[0])
-        else:seed=None
-        kwargs=dict(round_id=generation,seed_source=seed,mode='seeded' if seed else 'de_novo',n=1)
-        if role=='destroy':prompt=build_direct_destroy_prompt(**kwargs)
-        else:prompt=build_direct_repair_prompt(**kwargs,destroy_source=self._source(anchor))
-        relevant=[e for e in valid_edges(graph) if any(p in ids(e) for p in parents) or anchor in ids(e)]
-        concise=[{k:e[k] for k in ('destroy_id','repair_id','fitness','interaction','mean_seconds')} for e in relevant]
-        pool=[dict(id=i,description=self.pop.records[i].description[:220],origin=self.pop.records[i].origin)
-              for ids_ in self.pop.active.values() for i in ids_]
-        prompt+='\n\n[RRCE evolution context]\nAction: '+action+'\n'
-        prompt+='Fitness = mean relative best-so-far makespan gain over fixed-length single-solution LNS episodes, without LS. Higher is better. Runtime is a soft selection cost; improve quality without unnecessary work.\n'
-        prompt+='Active strategies: '+json.dumps(pool,ensure_ascii=False)+'\n'
-        prompt+='Measured pair evidence: '+json.dumps(concise,ensure_ascii=False)+'\n'
-        prompt+='These are measured observations, not a proof of causal synergy.\n'
-        for p in parents:
-            prompt+=f'Parent {p} (native methods are reference only; obey the standalone function interface):\n'+self._source(p)+'\n'
-        if anchor:
-            prompt+=f'Fixed or preferred opposite-role partner {anchor}:\n'+self._source(anchor)+'\n'
-        if action=='joint_crossover':
-            prompt+='Combine strengths of parent strategies and coordinate with the described partner. Generate only this role now.\n'
-        elif action=='single_side_refine':
-            prompt+='Keep the opposite partner fixed; improve this role for its structural behavior, but remain valid with other partners.\n'
-        elif action=='homogeneous_crossover':
-            prompt+='Combine distinct strengths of the same-role parents into a new algorithm.\n'
-        elif action=='mutation':
-            prompt+='Change the parent algorithm meaningfully, not just names or formatting.\n'
-        prompt+=('Use the exact declared context APIs. No fabricated APIs or instance-specific constants. '
-                 'Preserve retained robot membership and order. Optimize global makespan, not an isolated robot cost. '
-                 'For Repair, recompute insertion options as routes change and account for all robots in projected makespan. '
-                 'For Destroy, do not erase meaningful rankings by shuffling the entire ranked list. '
-                 'Avoid redundant cost calculations and repeated identical moves; use the supplied rng. '
-                 'Output a complete executable function for the requested role only.\n')
-        # Concrete contrast, not generic requests for novelty. Select the
-        # strongest and weakest measured same-role nodes; actual sources follow.
-        role_nodes=[n for n in graph['nodes'] if n['role']==role and n['partners']]
-        role_nodes.sort(key=lambda n:(-n['best_pair'],-n['observed_mean'],n['operator_id']))
-        if role_nodes:
-            strong,weak=role_nodes[0],role_nodes[-1]
-            for tag,node in (('strong',strong),('weak',weak)):
-                oid=node['operator_id']
-                measurements=[{k:e[k] for k in ('destroy_id','repair_id','fitness','mean_seconds')} for e in valid_edges(graph) if oid in ids(e)]
-                prompt+=f'\nComparative synthesis: {tag} operator {oid}, measured evidence {json.dumps(measurements)}. Source (native methods are reference only):\n'+self._source(oid)+'\n'
-        if role=='destroy':
-            prompt+=('\nStrategy direction overrides generic geometry suggestions: preserve meaningful stochastic exploration. '
-                     'Do not default to aspect ratio, sweep mismatch or bottleneck-only ranking. '
-                     'Consider randomized related clusters, route segments, multi-route exchange or adaptive mixtures; '
-                     'select a genuinely different mechanism when current strategies are similar. '
-                     'Explain how repeated calls avoid removing the same set indefinitely.\n')
-            prompt+=('\nPUBLIC INTERFACE (provided by host; do not define these classes):\n'
-                     'from mrta_rect_coverage.core.models import MultiRobotSolution\n'
-                     'from mrta_rect_coverage.llm.operator_evolution.protocols import DestroyResult\n'
-                     'def destroy(solution, context, rng):\n'
-                     '    # implement all removal decisions here\n'
-                     '    return DestroyResult(partial_solution=MultiRobotSolution(routes=routes), removed_tasks=removed, note="...")\n')
-        else:
-            prompt+=('\nEfficiency: avoid repeated insertion pricing for unchanged routes within an insertion step; '
-                     'reuse exact costs when valid and update affected routes only. Avoid an exhaustive extra search inside repair. '
-                     'Compare projected makespan with all unchanged robots.\n'
-                     'PUBLIC INTERFACE (provided by host; do not define these classes):\n'
-                     'from mrta_rect_coverage.core.models import MultiRobotSolution\n'
-                     'from mrta_rect_coverage.llm.operator_evolution.protocols import RepairResult\n'
-                     'def repair(partial_solution, unassigned_tasks, context, rng):\n'
-                     '    # implement all insertion decisions here\n'
-                     '    return RepairResult(solution=MultiRobotSolution(routes=routes), note="...")\n')
-        if action=='reflective_redesign':
-            prompt+='\nRedesign the weak parent mechanism using the contrast above; change the search decisions, not only constants.\n'
-        elif action=='diversity_injection':
-            prompt+='\nInject a different search family from the active descriptions, retaining a stochastic exploration path.\n'
-        elif action=='efficiency_improvement':
-            prompt+='\nImprove the selected slow, high-quality parent; preserve its useful decision mechanism while reducing repeated pricing and allocations.\n'
-        if feedback:prompt+='\nCorrect the previous execution or response error (not a request to change the other role):\n'+feedback
-        return prompt
+        descriptions=[dict(id=i,role=r,description=self.pop.records[i].description[:240],
+                           origin=self.pop.records[i].origin)
+                      for r,members in self.pop.active.items() for i in members]
+        redundancy=[item for g in self.generations for item in g.get('behavior_redundancy',[])]
+        return generation_prompt(role,action,generation,parents=parents,anchor=anchor,
+                                 sources=self._source,graph=graph,descriptions=descriptions,
+                                 feedback=feedback,redundancy=redundancy,
+                                 intensity_config=self.config)
+
+    def _remove_redundancy(self, ds, rs):
+        selected,decisions=behavior_representatives(ds,rs,self.evaluator.records)
+        for row in decisions:
+            print(f"  Redundant {row['role']} traces: {row['redundant']} -> {row['representative']}",flush=True)
+        return self.evaluator.graph(selected['destroy'],selected['repair']),decisions
 
     def _checkpoint(self, generation):
         save(self.output/'requests.json',self.requests)
@@ -306,7 +251,6 @@ class EvolutionEngine:
 
     def _generate(self, role, action, generation, parents, anchor, graph, partners):
         from .candidate_security import validate_candidate_source, code_sha256
-        from ...experiments.direct_dr_evolution_v1 import _parse_direct_raw_response
         feedback=None;previous=None
         for attempt in range(1+self.config['max_self_debug_per_slot']):
             call=len(self.requests)+1
@@ -325,15 +269,11 @@ class EvolutionEngine:
                 req.update(status='provider_error',error=f'{type(exc).__name__}: {exc}')
                 self._checkpoint(generation);raise
             if not drafts:
-                try:
-                    drafts=_parse_direct_raw_response(raw,role,call) if raw.is_file() else []
-                except (ValueError,SyntaxError) as exc:
-                    feedback=f'{type(exc).__name__}: {exc}\nRaw response:\n'+raw.read_text(encoding='utf-8')[:8000]
-                    req.update(status='parse_error',error=feedback);self._checkpoint(generation);continue
-            if not drafts:
-                feedback='No parsed program. Return the exact JSON output format.'
-                if raw.is_file():feedback+='\n'+raw.read_text(encoding='utf-8')[:8000]
-                req.update(status='empty_response',error=feedback);self._checkpoint(generation);continue
+                detail = getattr(self.provider,'last_call_metadata',{}).get('parse_error')
+                feedback='No usable program. Return STRATEGY followed by CODE and one complete Python code block.'
+                if detail:feedback+='\n'+str(detail)
+                if raw.is_file():feedback+='\nRaw response:\n'+raw.read_text(encoding='utf-8')[:8000]
+                req.update(status='parse_error',error=feedback);self._checkpoint(generation);continue
             draft=drafts[0];code=draft.code
             if not isinstance(code,str) or not code.strip():
                 feedback='Missing nonempty Python source';req.update(status='empty_source',error=feedback);self._checkpoint(generation);continue
@@ -384,10 +324,10 @@ class EvolutionEngine:
             feedback=json.dumps(own,ensure_ascii=False,default=str)+'\nFailed source:\n'+source;previous=oid
         return None
 
-    def _snapshot(self, generation, graph, action, children):
+    def _snapshot(self, generation, graph, action, children, redundancy=()):
         data=dict(generation=generation,action=action,children=children,active={k:list(v) for k,v in self.pop.active.items()},
                   best_pair=valid_edges(graph)[0],provider_calls=len(self.requests),
-                  measured_pairs=len(self.evaluator.records))
+                  measured_pairs=len(self.evaluator.records),behavior_redundancy=list(redundancy))
         self.generations.append(data)
         save(self.output/f'generation_{generation:03d}.json',dict(**data,population=self.pop.to_dict(),graph=graph,rng_state=self.rng.getstate()))
         self._checkpoint(generation)
@@ -455,27 +395,31 @@ class EvolutionEngine:
                 self.evaluator.ensure_rectangle(self.pop.active['destroy'],self.pop.active['repair'])
                 graph=self.evaluator.graph(self.pop.active['destroy'],self.pop.active['repair'])
                 if not valid_edges(graph):raise RuntimeError('Manual initialization failed')
+                manual_elite=ids(valid_edges(graph)[0])
                 initial_children=[]
                 for role in ('destroy','repair'):
                     opposite='repair' if role=='destroy' else 'destroy'
                     for action in ('seeded','de_novo'):
                         best=valid_edges(graph)[0]
-                        parent='D1' if role=='destroy' else 'R1'
-                        anchor=ids(best)[1 if role=='destroy' else 0]
+                        index=0 if role=='destroy' else 1
+                        parent=manual_elite[index]
+                        anchor=manual_elite[1-index] if action=='seeded' else ids(best)[1-index]
                         child=self._generate(role,action,0,[parent] if action=='seeded' else [],anchor,graph,list(self.pop.active[opposite]))
                         if child:
                             self.pop.set_active(role,[*self.pop.active[role],child]);initial_children.append(child)
                         graph=self.evaluator.graph(self.pop.active['destroy'],self.pop.active['repair'])
-                self._snapshot(0,graph,'initialize',initial_children)
+                graph,redundancy=self._remove_redundancy(self.pop.active['destroy'],self.pop.active['repair'])
+                for role in ('destroy','repair'):self.pop.set_active(role,graph[role])
+                self._snapshot(0,graph,'initialize',initial_children,redundancy)
                 start_generation=1
             actions=('single_side_refine','homogeneous_crossover','reflective_redesign','joint_crossover','efficiency_diversity')
             for generation in range(start_generation,self.config['upper_generations']+1):
                 action=actions[(generation-1)%len(actions)]
                 before={k:list(v) for k,v in self.pop.active.items()};children={}
-                elite=valid_edges(graph)[0];comp=complementary_edge(graph)
+                elite=valid_edges(graph)[0]
                 joint_edges=[elite]
                 if action=='joint_crossover':
-                    other=comp if comp and ids(comp)!=ids(elite) else next((e for e in valid_edges(graph) if ids(e)!=ids(elite)),None)
+                    other=joint_partner(graph,elite)
                     if other:joint_edges.append(other)
                 print(f'Generation {generation}: {action}',flush=True)
                 for role in ('destroy','repair'):
@@ -502,11 +446,11 @@ class EvolutionEngine:
                         if role=='repair' and children.get('destroy'):anchor=children['destroy']
                     elif action=='single_side_refine':
                         # Start from a measured compatible edge, not separate best nodes.
-                        edge=comp or elite;parents=[ids(edge)[index]];anchor=ids(edge)[1-index]
+                        edge=elite;parents=[ids(edge)[index]];anchor=ids(edge)[1-index]
                     else:
-                        parent=select_parent(graph,role,self.rng);parents=[parent];anchor=anchor_for(graph,parent,role)
+                        parent=ids(elite)[index];parents=[parent];anchor=anchor_for(graph,parent,role)
                         if action=='homogeneous_crossover':
-                            second=select_parent(graph,role,self.rng,exclude=parents)
+                            second=crossover_partner(graph,role,parent)
                             if second:parents.append(second)
                     partners=list(before[opposite])
                     if opposite in children:partners.append(children[opposite])
@@ -520,16 +464,18 @@ class EvolutionEngine:
                 ds=before['destroy']+([children['destroy']] if 'destroy' in children else [])
                 rs=before['repair']+([children['repair']] if 'repair' in children else [])
                 self.evaluator.ensure_rectangle(ds,rs)
-                expanded=self.evaluator.graph(ds,rs)
+                expanded,redundancy=self._remove_redundancy(ds,rs)
                 selected=select_survivors(expanded,self.pop.capacity_per_role,self.config.get('selection_cost_penalty',.005))
                 for role,members in selected.items():self.pop.set_active(role,members)
                 graph=self.evaluator.graph(self.pop.active['destroy'],self.pop.active['repair'])
                 for oid in list(self.evaluator.workers):
                     if oid not in self.pop.active[self.pop.records[oid].role]:self.evaluator.close_operator(oid)
-                self._snapshot(generation,graph,action,list(children.values()))
+                self._snapshot(generation,graph,action,list(children.values()),redundancy)
             portfolio=select_portfolio(graph,self.config['portfolio_max_edges'],self.config.get('selection_cost_penalty',.005),self.config.get('portfolio_min_edges',4))
             library=dict(schema='rrce_operator_library_v1',population=self.pop.to_dict(),graph=graph,portfolio=portfolio,
-                         selection_policy='episode and partner coverage; soft log2 runtime cost; sparse deployment',
+                         selection_policy='episode and partner coverage; matched-trace redundancy preference; soft log2 runtime cost; sparse deployment',
+                         discovery_revision='rrce_v1_4',prompt_protocol=PROMPT_PROTOCOL,
+                         behavior_redundancy=[item for g in self.generations for item in g.get('behavior_redundancy',[])],
                          generated_deployed_count=len({oid for edge in portfolio for oid in edge['pair'] if self.pop.records[oid].origin!='manual'}),
                          discovery_config=self.config,provider_calls=len(self.requests),generations=self.generations,
                          discovery_seconds=perf_counter()-self.started,
@@ -543,7 +489,9 @@ class EvolutionEngine:
                 upper_generations=self.config['upper_generations'], upper_lns_iterations=self.config['upper_lns_iterations'],
                 active=library['population']['active'], generated_active_count=library['generated_active_count'],
                 generated_deployed_count=library['generated_deployed_count'],
-                selection_policy=library['selection_policy'],
+                selection_policy=library['selection_policy'],discovery_revision=library['discovery_revision'],
+                prompt_protocol=library['prompt_protocol'],
+                behavior_redundancy=library['behavior_redundancy'],
                 provider_calls=library['provider_calls'], max_controller_calls=(4+2*self.config['upper_generations'])*(1+self.config['max_self_debug_per_slot']),
                 valid_pairs=sum(r['valid'] for r in self.evaluator.records.values()), measured_pairs=len(self.evaluator.records),
                 completed_moves=sum(r.get('completed_moves',0) for r in self.evaluator.records.values()),

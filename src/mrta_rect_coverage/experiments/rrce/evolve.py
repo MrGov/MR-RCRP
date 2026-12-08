@@ -1,4 +1,4 @@
-"""RRCE v1 unified entry: offline discovery and independent online MRTA solve.
+"""RRCE v1.4 unified entry: offline discovery and independent online MRTA solve.
 
 Run from the project root: python -m mrta_rect_coverage.experiments.rrce.evolve
 No historical outputs are required for a new discovery run.
@@ -15,6 +15,7 @@ from time import perf_counter
 
 from ...llm.operator_evolution.evolution_engine import EvolutionEngine, MANUAL_PAIR, save
 from ...llm.operator_evolution.operator_population import OperatorPopulation, file_hash
+from ...heuristics.rrce_destroy_intensity import DestroyIntensityPolicy
 
 ROOT=Path(__file__).resolve().parents[4]
 DEFAULT_CONFIG=ROOT/'configs/rrce_v1.json'
@@ -39,6 +40,7 @@ def load_config(path):
         if key in c and (not math.isfinite(c[key]) or c[key]<=0):raise ValueError(f'Invalid {key}')
     if 'lower_seconds_per_task' not in c and 'lower_search_budget_seconds' not in c:raise ValueError('Specify a lower budget')
     if not c['development_instances'] or len(set(c['development_instances']))!=len(c['development_instances']):raise ValueError('Specify distinct development instances')
+    DestroyIntensityPolicy.from_config(c)
     return c
 
 
@@ -59,7 +61,8 @@ def load_instances(paths):
 
 def discover(config, output, instances, *, resume=False):
     from ...llm.operator_evolution.provider_factory import build_provider
-    provider=build_provider('langchain_openai_compatible',raw_response_dir=output/'raw_responses')
+    from ...llm.operator_evolution.rrce_response import StrategyCodeProvider
+    provider=StrategyCodeProvider(build_provider('langchain_openai_compatible',raw_response_dir=output/'raw_responses'))
     engine=EvolutionEngine(ROOT,output,config,instances,provider)
     return engine.discover(resume=resume)
 
@@ -73,7 +76,7 @@ def lower_budget(instance, config):
 def solve_one(instance, pop, library_root, portfolio, config, seed):
     """Existing generation-atomic Population LNS; no model provider is created."""
     from ...heuristics.alns_solver import ALNSConfig
-    from ...heuristics.direct_operator_solver import DirectDROperatorSolver
+    from ...heuristics.rrce_population_solver import RRCEPopulationSolver
     from ...core.dp_evaluator import RouteDPEvaluator
     from ...core.solution_evaluator import MultiRobotSolutionEvaluator
     t=perf_counter()
@@ -81,7 +84,8 @@ def solve_one(instance, pop, library_root, portfolio, config, seed):
     cfg=ALNSConfig.enhanced(iterations=None,max_runtime_seconds=budget,
             random_seed=seed,destroy_fraction=config['destroy_fraction'],priced_local_search=True,
             local_search_max_iterations=config['lower_ls_max_iterations'],segment_length=10)
-    solver=DirectDROperatorSolver(instance,constructor='spatial_sort',config=cfg,
+    solver=RRCEPopulationSolver(instance,constructor='spatial_sort',config=cfg,
+            intensity_policy=DestroyIntensityPolicy.from_config(config),
             population_size=config['lower_population_size'],diversity_weight=.15,quality_gap=.12,acceptance_mode='all')
     pairs=[tuple(e['pair']) for e in portfolio]
     with ExitStack() as stack:
@@ -107,6 +111,7 @@ def solve_one(instance, pop, library_root, portfolio, config, seed):
              generations_completed=result.generations_completed,generations_attempted=result.generations_attempted,
              incomplete_iterations=result.incomplete_iterations,fallback_events=result.fallback_events,
              timing_breakdown_seconds=result.timing_breakdown_seconds,generated_operator_execution=solver.generated_operator_execution,
+             destroy_intensity_history=solver.intensity_history,
              portfolio=portfolio,runtime_pairs=names,pair_weights_initial=priors,pair_weights_final=dict(solver.pair_weights),
              pair_stats={key:{**{k:v for k,v in stat.items() if k!='accepted'},
                     'positive_reward_count':stat['accepted']} for key,stat in solver.deployment_stats.items()},history=result.iteration_history,population_history=result.population_history,
@@ -119,6 +124,9 @@ def solve_one(instance, pop, library_root, portfolio, config, seed):
 def solve_library(library_path, config, instances, output, manual_baseline=False):
     lib=read_json(library_path)
     if lib.get('schema')!='rrce_operator_library_v1':raise ValueError('Expected RRCE v1 library.json')
+    if lib.get('discovery_revision')!='rrce_v1_4':raise ValueError('Use the matching older solver for older libraries; v1.4 uses a different evaluation policy')
+    if DestroyIntensityPolicy.from_config(lib['discovery_config']) != DestroyIntensityPolicy.from_config(config):
+        raise ValueError('Lower destroy intensity must match the library discovery policy')
     root=Path(library_path).resolve().parent
     pop=OperatorPopulation.from_dict(lib['population'])
     conditions=[('rrce',lib['portfolio'])]
@@ -137,7 +145,7 @@ def solve_library(library_path, config, instances, output, manual_baseline=False
                 row=solve_one(instance,chosen,root,portfolio,config,seed)
                 row.update(instance_id=iid,condition=label)
                 dest=output/'solves'/f'{index:03d}_{seed}_{label}.json';save(dest,row)
-                compact={k:v for k,v in row.items() if k not in ('history','population_history','fallback_events','generated_operator_execution','pair_stats','portfolio','runtime_pairs','pair_weights_initial','pair_weights_final','best_routes','timing_breakdown_seconds')}
+                compact={k:v for k,v in row.items() if k not in ('history','population_history','fallback_events','generated_operator_execution','pair_stats','portfolio','runtime_pairs','pair_weights_initial','pair_weights_final','best_routes','timing_breakdown_seconds','destroy_intensity_history')}
                 compact['evidence']=dest.relative_to(output).as_posix();rows.append(compact)
                 print(f'{label} | {iid} | seed={seed}: makespan={row["makespan"]}, valid={row["valid"]}',flush=True)
     baselines={(r['instance_id'],r['seed']):r for r in rows if r['condition']=='manual_fixed' and r['valid']}
@@ -169,6 +177,7 @@ def main(argv=None):
     parser.add_argument('--manual-baseline',action='store_true',help='Run bottleneck-regret, random-regret, and nine-pair manual portfolio controls')
     args=parser.parse_args(argv)
     config=load_config(args.config)
+    if args.mode!='solve':config['discovery_revision']='rrce_v1_4'
     if args.generations is not None:
         if args.generations<1:parser.error('--generations must be positive')
         config['upper_generations']=args.generations
@@ -182,7 +191,7 @@ def main(argv=None):
     if args.resume_from and args.mode=='solve':parser.error('--resume-from requires all or discover mode')
     if args.mode=='solve' and not args.library:parser.error('--mode solve requires --library')
     if args.mode!='solve' and (args.library or args.instance):parser.error('--library and --instance are solve-only options')
-    output=(args.output or ROOT/'outputs'/('rrce_v1_1_solve_001' if args.mode=='solve' else 'rrce_v1_1_001')).resolve()
+    output=(args.output or ROOT/'outputs'/('rrce_v1_4_solve_001' if args.mode=='solve' else 'rrce_v1_4_001')).resolve()
     if output.exists():raise FileExistsError(f'Choose a fresh --output directory: {output}')
     instances,metadata=load_instances(args.instance or config['development_instances'])
     if args.mode=='solve' and output.is_relative_to(args.library.resolve().parent):raise ValueError('Keep solve output separate from the offline library')
@@ -190,6 +199,7 @@ def main(argv=None):
         source=args.resume_from.resolve()
         if output.is_relative_to(source):raise ValueError('Keep resume output separate from original run')
         prior=read_json(source/'run_config.json')
+        if prior['config'].get('discovery_revision')!='rrce_v1_4':raise ValueError('Resume requires RRCE v1.4 discovery; use the matching older code for older runs')
         if prior['config']!=config:raise ValueError('Resume requires the original discovery configuration')
         if [(r['instance_id'],r['sha256']) for r in prior['instances']]!=[(r['instance_id'],r['sha256']) for r in metadata]:
             raise ValueError('Resume requires the original instance panel')

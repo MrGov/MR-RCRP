@@ -1,4 +1,5 @@
 {
+  "discovery_revision": "rrce_v1_4",
   "upper_generations": 5,
   "upper_lns_iterations": 100,
   "operator_capacity_per_role": 5,
@@ -20,5 +21,17 @@
   ],
   "lower_seconds_per_task": 1.0,
   "portfolio_min_edges": 4,
-  "selection_cost_penalty": 0.005
+  "selection_cost_penalty": 0.005,
+  "destroy_intensity": {
+    "stagnation_moves": [
+      20,
+      40
+    ],
+    "fractions": [
+      0.3,
+      0.4
+    ],
+    "pulse_width_moves": 10,
+    "repeat_period_moves": 40
+  }
 }
