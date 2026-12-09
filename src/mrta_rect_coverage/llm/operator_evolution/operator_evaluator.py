@@ -1,101 +1,22 @@
-"""Fixed-iteration single-trajectory LNS and measured D/R compatibility.
-
-No history-file dependency and no local search in upper-level evaluation.
-The native solver supplies D/R, exact DP, insertion pricing and SA acceptance.
+"""Fixed-iteration pair evaluation using the exact same single-incumbent
+D/R/Priced-LS/SA kernel as formal deployment. No historical run dependency.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
 from itertools import product
-import math
 from statistics import mean
-from time import perf_counter
 
-from ...heuristics.rrce_destroy_intensity import DestroyIntensityPolicy, DestroyIntensityState
-
-
-def clone(solution):
-    from ...core.models import MultiRobotSolution
-    return MultiRobotSolution(routes=[list(r) for r in solution.routes])
+from ...heuristics.rrce_destroy_intensity import DestroyIntensityPolicy
+from ...heuristics.rrce_single_solver import RRCEPairSolver, make_config, clone, retained
+from ...heuristics.rrce_initialization import (load_initializations, ensure_initialization,
+                                               install_initialization)
 
 
-def retained(solution, removed):
-    removed = set(removed)
-    return [[t for t in route if t not in removed] for route in solution.routes]
-
-
-def rollout(solver, pair, iterations, *, exact_destroy=True, intensity_policy=None):
-    """One fixed-pair LNS episode. Count attempted moves, not improvements.
-
-    A failed generated operation invalidates the episode immediately. Its
-    fallback is not credited. No extra moves, LS or wall-clock stop.
-    """
-    d, r = pair
-    current = clone(solver.initial_solution)
-    evaluation = solver.solution_evaluator.evaluate(current)
-    initial = evaluation.makespan
-    best, best_solution = initial, clone(current)
-    if not math.isfinite(initial) or initial <= 0 or not solver._is_valid_full_solution(current):
-        raise ValueError('Invalid initial solution')
-    initial_temperature = solver._initial_temperature(initial)
-    policy = intensity_policy or DestroyIntensityPolicy(solver.config.destroy_fraction, (), ())
-    intensity = DestroyIntensityState(policy)
-    initial_routes = [list(r) for r in current.routes]
-    history = [initial]
-    removed_counts = []
-    requested_counts = []
-    accepted = improvements = 0
-    start = perf_counter()
-    error = None
-    failure = None
-    for step in range(iterations):
-        remove_count = intensity.count(solver.instance.task_count)
-        requested_counts.append(remove_count)
-        fallback_start = len(solver.fallback_events)
-        partial, removed = solver.destroy_ops[d](clone(current), evaluation, remove_count)
-        if len(solver.fallback_events) != fallback_start:
-            failure = solver.fallback_events[-1]
-        elif (not solver._is_valid_destroy_partition(current, partial, removed)
-              or not 1 <= len(removed) <= remove_count
-              or (exact_destroy and len(removed) != remove_count)
-              or partial.routes != retained(current, removed)):
-            failure = dict(operator_name=d, execution_status='invalid_solution', reason='Destroy partition/retained-order/count contract')
-        if failure:
-            error = failure.get('reason','Destroy failed'); break
-        removed_counts.append(len(removed))
-        partial_eval = solver.solution_evaluator.evaluate_partial(partial)
-        partial_routes = [list(x) for x in partial.routes]
-        child = solver.repair_ops[r](clone(partial), list(removed), partial_eval)
-        if len(solver.fallback_events) != fallback_start:
-            failure = solver.fallback_events[-1]
-        elif not solver._is_valid_full_solution(child) or retained(child, removed) != partial_routes:
-            failure = dict(operator_name=r, execution_status='invalid_solution', reason='Repair completeness/retained-order contract')
-        if failure:
-            error = failure.get('reason','Repair failed'); break
-        candidate = solver.solution_evaluator.evaluate(child)
-        if not math.isfinite(candidate.makespan) or candidate.makespan <= 0:
-            raise ValueError('Host returned invalid objective')
-        temperature = solver._progress_temperature(initial_temperature, 0., step)
-        take, _ = solver._accept(evaluation, candidate, temperature)
-        if take:
-            current, evaluation = child, candidate
-            accepted += 1
-        improved = candidate.makespan < best
-        if improved:
-            best, best_solution = candidate.makespan, clone(child)
-            improvements += 1
-        intensity.observe(improved)
-        history.append(best)
-    valid = failure is None and len(history) == iterations + 1
-    return dict(valid=valid, iterations_attempted=(step+1 if iterations else 0),
-                iterations_completed=len(history)-1, initial_makespan=initial,
-                makespan=best if valid else None,
-                gain=(initial-best)/initial if valid else None,
-                best_routes=best_solution.routes if valid else None,
-                initial_routes=initial_routes, best_history=history, removed_counts=removed_counts, requested_remove_counts=requested_counts,
-                accepted=accepted, global_improvements=improvements,
-                seconds=perf_counter()-start, failure=failure, error=error,
-                generated_execution=solver.generated_operator_execution)
+def rollout(solver, pair, iterations):
+    """Fixed pair, same production search kernel and one complete move per step."""
+    if list(solver.pairs) != [tuple(pair)] or solver.config.iterations != iterations:
+        raise ValueError('Upper rollout must use one fixed pair and its declared move limit')
+    return solver.solve(capture_history=False)
 
 
 class PairEvaluator:
@@ -106,25 +27,26 @@ class PairEvaluator:
         self.workers = {}
         self.records = {}
         self.initial_routes = {}
+        self.initializations = load_initializations(output, config)
 
     def evaluate(self, pair):
         pair=tuple(pair)
         if pair in self.records:
             return self.records[pair]
-        from ...heuristics.alns_solver import ALNSConfig
-        from ...heuristics.direct_operator_solver import DirectDROperatorSolver
         rows=[]
         for iid,instance in self.instances.items():
+            initial = ensure_initialization(iid, instance, self.config, self.output, self.initializations)
             for seed in self.config['seeds']:
-                cfg=ALNSConfig.enhanced(iterations=self.config['upper_lns_iterations'], max_runtime_seconds=None,
-                     random_seed=seed, destroy_fraction=self.config['destroy_fraction'], priced_local_search=False)
-                solver=DirectDROperatorSolver(instance, constructor='spatial_sort',config=cfg,population_size=1,
-                       diversity_weight=.15, quality_gap=.12, acceptance_mode='sa')
+                cfg=make_config(self.config, seed, iterations=self.config['upper_lns_iterations'])
+                solver=RRCEPairSolver(instance,constructor='spatial_sort',config=cfg,
+                    intensity_policy=DestroyIntensityPolicy.from_config(self.config))
+                install_initialization(solver,initial)
                 names=self.population.attach_pairs(solver,[pair],self.output,self.stack,
                         self.config['candidate_timeout_ms'],evaluation=True,proxies=self.workers)
-                row=rollout(solver,names[0],self.config['upper_lns_iterations'],
-                            exact_destroy=self.population.records[pair[0]].origin!='manual',
-                            intensity_policy=DestroyIntensityPolicy.from_config(self.config))
+                row=rollout(solver,names[0],self.config['upper_lns_iterations'])
+                # Compact upper evidence retains trajectories, pre/post-LS and costs,
+                # but not redundant per-move dictionaries used for online traces.
+                row.pop('history',None);row.pop('destroy_intensity_history',None)
                 row.update(instance_id=iid,seed=seed)
                 key=(iid,seed)
                 old=self.initial_routes.setdefault(key,row['initial_routes'])
@@ -209,5 +131,5 @@ def build_rollout_graph(ds, rs, records):
                   observed_mean=mean(values) if values else None,best_pair=max(values) if values else None,
                   balanced_mean=(dm if index==0 else rm).get(oid)))
     return dict(destroy=ds,repair=rs,complete_rectangle=complete,nodes=nodes,edges=edges,
-                fitness='mean relative best-so-far improvement after fixed LNS moves; no LS',
+                fitness='mean relative best-so-far makespan gain after fixed D/R/Priced LS/SA moves',
                 interaction='two-way residual on valid complete rectangle; unknown otherwise')

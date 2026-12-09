@@ -23,6 +23,13 @@ NATIVE = {
     'repair': ('greedy_insertion','regret_k_insertion','bottleneck_balancing_insertion'),
 }
 MANUAL_PAIR = ('D1','R1')
+# Predeclared baseline; never selected by the current run's rollout scores.
+# IDs refer to the unchanged NATIVE ordering above.
+PRESET_MANUAL_PAIRS = (('D0','R0'),('D0','R1'),('D1','R1'),('D2','R2'))
+MANUAL_DS = ('D0','D1','D2')
+MANUAL_RS = ('R0','R1','R2')
+PORTFOLIO_SIZE = len(PRESET_MANUAL_PAIRS)
+
 
 
 def save(path, data):
@@ -143,7 +150,7 @@ def select_portfolio(graph, max_edges, cost_penalty=.005, min_edges=4):
     if not u:raise ValueError('No valid deployment')
     chosen=[max(u,key=lambda p:(mean(u[p]),mean(gains[p])))]
     # The predefined native reference is one deployment anchor, not universal
-    # node coverage. Upper no-LS quality need not transfer to lower Priced LS.
+    # node coverage. The reference stays available for cooperative search.
     if max_edges>1 and MANUAL_PAIR in u and MANUAL_PAIR not in chosen:
         chosen.append(MANUAL_PAIR)
     while len(chosen)<min(max_edges,len(u)):
@@ -156,6 +163,41 @@ def select_portfolio(graph, max_edges, cost_penalty=.005, min_edges=4):
     quality={p:mean(u[p]) for p in chosen};lo,hi=min(quality.values()),max(quality.values())
     return [dict(pair=list(p),fitness=mean(gains[p]),selection_utility=quality[p],
                  initial_weight=(1. if hi-lo<1e-12 else .5+(quality[p]-lo)/(hi-lo))) for p in chosen]
+
+
+
+def preset_manual_portfolio():
+    """B2-1: four fixed manual edges, no offline scores or learned priors."""
+    return [dict(pair=list(p),fitness=None,selection_utility=None,initial_weight=1.,
+                 source='predeclared_manual') for p in PRESET_MANUAL_PAIRS]
+
+
+def four_edge_portfolio(graph, cost_penalty, *, manual_graph=None):
+    """Exactly four deployment edges, using the existing portfolio selector.
+
+    If behavioral pruning leaves fewer than four valid active edges, fill the
+    candidate pool with *already evaluated* native edges (no additional rollout
+    or LLM call). Deployment membership is separate from evolutionary survival.
+    """
+    candidate_graph = graph
+    supplements = []
+    if len(valid_edges(graph)) < PORTFOLIO_SIZE and manual_graph is not None:
+        known = {ids(e) for e in valid_edges(graph)}
+        supplements = [e for e in valid_edges(manual_graph) if ids(e) not in known]
+        # Avoid duplicate keys (including previously unmeasured/invalid edges).
+        additions = {ids(e) for e in supplements}
+        candidate_graph = {**graph, 'edges':[e for e in graph['edges'] if ids(e) not in additions]+supplements}
+    selected = select_portfolio(candidate_graph,PORTFOLIO_SIZE,cost_penalty,PORTFOLIO_SIZE)
+    if len(selected) != PORTFOLIO_SIZE:
+        raise RuntimeError('Fewer than four valid edges; cannot perform a matched-size benchmark')
+    supplemental_ids = {ids(e) for e in supplements}
+    for e in selected:
+        # Keep the original offline utility-derived prior for reproducibility,
+        # but use equal starting weights for all three online benchmark arms.
+        e['offline_weight_prior'] = e['initial_weight']
+        e['initial_weight'] = 1.
+        e['source'] = 'evaluated_manual_supplement' if tuple(e['pair']) in supplemental_ids else 'evaluated_edge'
+    return selected
 
 
 CANONICAL_MODULES={'MultiRobotSolution':'mrta_rect_coverage.core.models',
@@ -385,6 +427,9 @@ class EvolutionEngine:
                             previous=self.evaluator.initial_routes.setdefault(key,row['initial_routes'])
                             if previous!=row['initial_routes']:
                                 raise ValueError(f'Archived initial routes differ for {key}')
+                for (iid,seed), routes in self.evaluator.initial_routes.items():
+                    if self.evaluator.initializations.get(iid,{}).get('routes') != routes:
+                        raise ValueError(f'Resumed common initialization differs: {iid}, seed={seed}')
                 graph=self.evaluator.graph(self.pop.active['destroy'],self.pop.active['repair'])
                 if graph!=last['graph']:
                     raise ValueError('Recovered active graph differs from completed snapshot')
@@ -471,10 +516,21 @@ class EvolutionEngine:
                 for oid in list(self.evaluator.workers):
                     if oid not in self.pop.active[self.pop.records[oid].role]:self.evaluator.close_operator(oid)
                 self._snapshot(generation,graph,action,list(children.values()),redundancy)
-            portfolio=select_portfolio(graph,self.config['portfolio_max_edges'],self.config.get('selection_cost_penalty',.005),self.config.get('portfolio_min_edges',4))
+            # Native 3x3 scores were already obtained before the first LLM call.
+            # Reuse the same cached panel for B2, even if a native member was
+            # later eliminated from the evolutionary active pools.
+            manual_graph=self.evaluator.graph(MANUAL_DS,MANUAL_RS)
+            cost_penalty=self.config.get('selection_cost_penalty',.005)
+            b2_portfolio=four_edge_portfolio(manual_graph,cost_penalty)
+            portfolio=four_edge_portfolio(graph,cost_penalty,manual_graph=manual_graph)
             library=dict(schema='rrce_operator_library_v1',population=self.pop.to_dict(),graph=graph,portfolio=portfolio,
                          selection_policy='episode and partner coverage; matched-trace redundancy preference; soft log2 runtime cost; sparse deployment',
-                         discovery_revision='rrce_v1_4',prompt_protocol=PROMPT_PROTOCOL,
+                         discovery_revision='rrce_v1_5',prompt_protocol=PROMPT_PROTOCOL,
+                         initialization_protocol='rrce_best_of_five_initial_ls_v1',
+                         manual_graph=manual_graph,b2_portfolio=b2_portfolio,
+                         b2_1_portfolio=preset_manual_portfolio(),
+                         available_conditions=['rrce','b2','b2-1'],
+                         online_weight_initialization='equal_1.0',
                          behavior_redundancy=[item for g in self.generations for item in g.get('behavior_redundancy',[])],
                          generated_deployed_count=len({oid for edge in portfolio for oid in edge['pair'] if self.pop.records[oid].origin!='manual'}),
                          discovery_config=self.config,provider_calls=len(self.requests),generations=self.generations,
@@ -483,7 +539,7 @@ class EvolutionEngine:
                          resumed_from_generation=self.resume_generation,
                          provider_error_calls=sum(r.get('status')=='provider_error' for r in self.requests),
                          generated_active_count=sum(self.pop.records[i].origin!='manual' for members in self.pop.active.values() for i in members),
-                         evaluation_scope='development only; no LS; fixed move budget; generated timeout remains bounded')
+                         evaluation_scope='development only; common Best-of-five + initial LS; fixed D/R/Priced LS/SA move budget; generated timeout remains bounded')
             save(self.output/'library.json',library)
             save(self.output/'discovery_summary.json',dict(
                 upper_generations=self.config['upper_generations'], upper_lns_iterations=self.config['upper_lns_iterations'],
@@ -495,7 +551,7 @@ class EvolutionEngine:
                 provider_calls=library['provider_calls'], max_controller_calls=(4+2*self.config['upper_generations'])*(1+self.config['max_self_debug_per_slot']),
                 valid_pairs=sum(r['valid'] for r in self.evaluator.records.values()), measured_pairs=len(self.evaluator.records),
                 completed_moves=sum(r.get('completed_moves',0) for r in self.evaluator.records.values()),
-                generations=self.generations, portfolio=portfolio, discovery_seconds=library['discovery_seconds'],
+                generations=self.generations, portfolio=portfolio, b2_portfolio=b2_portfolio, b2_1_portfolio=library['b2_1_portfolio'], discovery_seconds=library['discovery_seconds'],
                 discovery_time_scope=library['discovery_time_scope'], resumed_from_generation=self.resume_generation,
                 provider_error_calls=library['provider_error_calls'],
                 note='Development-only discovery; final timed performance not inferred from rollout fitness.'))

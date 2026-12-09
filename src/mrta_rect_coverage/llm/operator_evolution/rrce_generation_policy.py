@@ -1,4 +1,4 @@
-"""RRCE v1.4: direct-program generation and measured behavioral diversity.
+"""RRCE v1.5: direct-program generation and measured behavioral diversity.
 
 The fixed-iteration evaluator uses external destroy-intensity control. Redundancy is
 an empirical observation on the current common panel, not program equivalence.
@@ -183,7 +183,7 @@ def generation_prompt(role, action, generation, *, parents, anchor, sources, gra
     if not feedback and action not in ('de_novo', 'efficiency_improvement'):
         directive += ' Change meaningful search decisions, not just names, comments or equivalent code.'
     context = [f'Role={role}; action={action}; generation={generation}; protocol={PROMPT_PROTOCOL}.',
-               'Host destroy-intensity schedule (not controlled by the operator): '+json.dumps(dict(base=policy.base,stagnation_moves=policy.thresholds,fractions=policy.levels,pulse_width_moves=policy.pulse_width_moves,repeat_period_moves=policy.repeat_period_moves))+('. Each pulse starts at its threshold and repeats every repeat_period_moves; outside pulse windows the base fraction applies.' if policy.pulse_width_moves is not None else '.')+' Global best improvement resets stagnation. Upper changes between moves; lower between generations.']
+               'Host destroy-intensity schedule (not controlled by the operator): '+json.dumps(dict(base=policy.base,stagnation_moves=policy.thresholds,fractions=policy.levels,pulse_width_moves=policy.pulse_width_moves,repeat_period_moves=policy.repeat_period_moves))+('. Each pulse starts at its threshold and repeats every repeat_period_moves; outside pulse windows the base fraction applies.' if policy.pulse_width_moves is not None else '.')+' Global best improvement resets stagnation. Both upper and lower change between completed moves.']
     if action != 'de_novo':
         nodes = sorted((n for n in graph['nodes'] if n['role']==role and n['partners']),
                        key=lambda n:(-n['best_pair'],-n['observed_mean'],n['operator_id']))
@@ -205,7 +205,7 @@ def generation_prompt(role, action, generation, *, parents, anchor, sources, gra
             relevant.append(dict(d=e['destroy_id'],r=e['repair_id'],fitness=e['fitness'],
                    episode_gains=e.get('episode_gains',[]),mean_seconds=e.get('mean_seconds'),
                    interaction=e.get('interaction'),progress=stages))
-        context.append('Measured performance (higher gain, lower cost preferred): fixed continuous single-solution LNS moves, no LS. Fitness is mean relative best-so-far makespan gain. Episode vectors follow the common instance/seed panel order; progress contains quartile best-so-far gains and the last global improvement step. Interaction is an observed residual, not causal evidence.\n'+json.dumps(relevant,ensure_ascii=False,separators=(',',':')))
+        context.append('Measured performance (higher gain, lower cost preferred): fixed continuous single-solution D/R + Priced LS + SA moves, starting from the common Best-of-five + initial LS solution. Fitness is mean relative best-so-far makespan gain. Episode vectors follow the common instance/seed panel order; progress contains quartile best-so-far gains and the last global improvement step. Interaction is an observed residual, not causal evidence.\n'+json.dumps(relevant,ensure_ascii=False,separators=(',',':')))
         context.append('Active strategy descriptions (not evidence of behavior):\n'+json.dumps(descriptions,ensure_ascii=False))
         if redundancy:
             context.append('Recent matching rollout traces (finite-panel observation):\n'+json.dumps(list(redundancy)[-4:],ensure_ascii=False))

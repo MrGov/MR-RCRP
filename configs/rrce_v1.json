@@ -1,17 +1,16 @@
 {
-  "discovery_revision": "rrce_v1_4",
+  "discovery_revision": "rrce_v1_5",
   "upper_generations": 5,
   "upper_lns_iterations": 100,
   "operator_capacity_per_role": 5,
   "max_self_debug_per_slot": 1,
-  "portfolio_max_edges": 6,
+  "portfolio_max_edges": 4,
   "evolution_seed": 23,
   "seeds": [
     23
   ],
   "destroy_fraction": 0.2,
   "candidate_timeout_ms": 1500.0,
-  "lower_population_size": 10,
   "lower_ls_max_iterations": 20,
   "development_instances": [
     "data/structural_benchmark_v1/development/HV-GEOM/R2_T20_0.txt",
@@ -33,5 +32,10 @@
     ],
     "pulse_width_moves": 10,
     "repeat_period_moves": 40
-  }
+  },
+  "lower_seeds": [
+    23,
+    47,
+    71
+  ]
 }
